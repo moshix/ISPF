@@ -47,7 +47,9 @@ export class EditScreen implements Screen {
   }
 
   get heading(): string {
-    return `${this.session.readOnly ? 'BROWSE' : 'EDIT'} - ${this.target.name}`;
+    const { name } = this.target;
+    // The end of a long path tells more than its start.
+    return `${this.session.readOnly ? 'BROWSE' : 'EDIT'} - ${name.length > 50 ? `...${name.slice(-47)}` : name}`;
   }
 
   get message(): Message | undefined {

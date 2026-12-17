@@ -13,6 +13,8 @@ export interface ShellResult {
   readonly text: string[];
   /** The program used the whole screen, as an editor does, so `text` is of little use. */
   readonly fullScreen: boolean;
+  /** It was a shell to type in, not a command. */
+  readonly interactive: boolean;
 }
 
 export interface ShellOptions {
@@ -149,16 +151,24 @@ function strings(values: readonly string[]): Buffer {
   }));
 }
 
+const WINDOWS_SHELL = /^[\w.\\/:-]*(cmd|powershell|pwsh|bash|wsl)(\.exe)?$/i;
+
+/** True when the command is only the name of a shell. */
+export function isShell(command: string, system = platform()): boolean {
+  const text = command.trim();
+  return system === 'win32' ? WINDOWS_SHELL.test(text) : /^[\w./+-]+$/.test(text) && SHELLS.has(basename(text));
+}
+
 /** Program and arguments; on Windows one command line. */
 export function shellCommand(command: string, env: NodeJS.ProcessEnv, system = platform()): string[] {
   const text = command.trim();
   if (system === 'win32') {
     const shell = env['ComSpec'] || env['COMSPEC'] || 'cmd.exe';
     // With /s cmd removes exactly the outer quotes and leaves the rest as it was typed.
-    return [/^[\w.\\/:-]*(cmd|powershell|pwsh|bash|wsl)(\.exe)?$/i.test(text) ? text : `"${shell}" /d /s /c "${text}"`];
+    return [isShell(text, system) ? text : `"${shell}" /d /s /c "${text}"`];
   }
   // A login shell reads the profile with the user's PATH, which a program started from an icon lacks.
-  if (/^[\w./+-]+$/.test(text) && SHELLS.has(basename(text))) return [text, '-l'];
+  if (isShell(text, system)) return [text, '-l'];
   return [env['SHELL'] || '/bin/sh', '-c', text];
 }
 
@@ -170,6 +180,16 @@ function terminalEnvironment(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   return own;
 }
 
+/** One end of a selection. */
+interface Anchor {
+  /** Keeps its line when older ones drop out of the scrollback. The alternate screen has none. */
+  readonly marker: IMarker | undefined;
+  readonly line: number;
+  readonly col: number;
+}
+/** Current line of an anchor; -1 when the line no longer exists. */
+const lineOf = (a: Anchor): number => (a.marker ? a.marker.line : a.line);
+
 const signalName = (number: number): string => Object.entries(constants.signals).find(([, n]) => n === number)?.[0] ?? `signal ${number}`;
 
 /** A live terminal as a panel: a program in a pseudo terminal, drawn through an emulator. */
@@ -177,7 +197,8 @@ export class ShellScreen implements Screen {
   readonly topic = 'COMMAND';
   readonly heading: string;
   message: Message | undefined;
-  private readonly terminal = new Terminal({ rows: 24, cols: 80, scrollback: SCROLLBACK, allowProposedApi: true });
+  /** Its log goes to the console, where it would damage the screen of the terminal version. */
+  private readonly terminal = new Terminal({ rows: 24, cols: 80, scrollback: SCROLLBACK, allowProposedApi: true, logLevel: 'off' });
   private child: ChildProcessWithoutNullStreams | undefined;
   private begun = false;
   private ended = false;
@@ -190,8 +211,7 @@ export class ShellScreen implements Screen {
   private pending = 0;
   private redraw: NodeJS.Timeout | undefined;
   private stopTimer: NodeJS.Timeout | undefined;
-  /** Markers keep their line when older lines drop out of the scrollback. */
-  private selection: { from: IMarker; fromCol: number; to: IMarker; toCol: number; dragged: boolean } | undefined;
+  private selection: { readonly from: Anchor; readonly to: Anchor; readonly dragged: boolean } | undefined;
 
   private constructor(private readonly options: ShellOptions, private readonly nav: Navigator) {
     this.heading = options.command.trim();
@@ -316,7 +336,7 @@ export class ShellScreen implements Screen {
     // An empty write is processed after all output before it.
     this.terminal.write('', () => {
       clearTimeout(this.redraw);
-      const result = { status, text: this.lines(), fullScreen: this.fullScreen };
+      const result = { status, text: this.lines(), fullScreen: this.fullScreen, interactive: isShell(this.options.command) };
       this.options.onChange();
       this.options.onExit(result);
     });
@@ -393,35 +413,36 @@ export class ShellScreen implements Screen {
   // -------------------------------------------------------------- selection
 
   private clearSelection(): void {
-    this.selection?.from.dispose();
-    this.selection?.to.dispose();
+    this.selection?.from.marker?.dispose();
+    this.selection?.to.marker?.dispose();
     this.selection = undefined;
   }
 
-  private markerAt(row: number): IMarker {
+  /** `line` counts from the start of the scrollback. */
+  private anchor(line: number, col: number): Anchor {
     const buffer = this.terminal.buffer.active;
-    return this.terminal.registerMarker(buffer.viewportY + row - buffer.baseY - buffer.cursorY);
+    return { marker: this.terminal.registerMarker(line - buffer.baseY - buffer.cursorY), line, col };
   }
 
   private mouse(action: 'down' | 'drag', row: number, col: number): void {
+    const line = this.terminal.buffer.active.viewportY + row;
     if (action === 'down') {
       this.clearSelection();
-      this.selection = { from: this.markerAt(row), fromCol: col, to: this.markerAt(row), toCol: col, dragged: false };
+      this.selection = { from: this.anchor(line, col), to: this.anchor(line, col), dragged: false };
       return;
     }
     if (!this.selection) return;
-    this.selection.to.dispose();
-    this.selection = { ...this.selection, to: this.markerAt(row), toCol: col, dragged: true };
+    this.selection.to.marker?.dispose();
+    this.selection = { ...this.selection, to: this.anchor(line, col), dragged: true };
   }
 
   /** First and last selected cell, counted through all lines. */
   private selectedCells(): { from: number; to: number } | undefined {
     const s = this.selection;
-    // A marker loses its line when that line is dropped from the scrollback.
-    if (!s?.dragged || s.from.line < 0 || s.to.line < 0) return undefined;
+    if (!s?.dragged || lineOf(s.from) < 0 || lineOf(s.to) < 0) return undefined;
     const { cols } = this.terminal;
-    const a = s.from.line * cols + s.fromCol;
-    const b = s.to.line * cols + s.toCol;
+    const a = lineOf(s.from) * cols + s.from.col;
+    const b = lineOf(s.to) * cols + s.to.col;
     return { from: Math.min(a, b), to: Math.max(a, b) };
   }
 
@@ -509,12 +530,7 @@ export class ShellScreen implements Screen {
   private selectAll(): void {
     const buffer = this.terminal.buffer.active;
     this.clearSelection();
-    const end = buffer.baseY + this.terminal.rows - 1;
-    const cursor = buffer.baseY + buffer.cursorY;
-    this.selection = {
-      from: this.terminal.registerMarker(-cursor), fromCol: 0,
-      to: this.terminal.registerMarker(end - cursor), toCol: this.terminal.cols - 1, dragged: true,
-    };
+    this.selection = { from: this.anchor(0, 0), to: this.anchor(buffer.baseY + this.terminal.rows - 1, this.terminal.cols - 1), dragged: true };
   }
 
   private paste(text: string): void {

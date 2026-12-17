@@ -107,9 +107,15 @@ export const TOPICS: Readonly<Record<string, readonly string[]>> = {
     'Macros can do all that you can do: run only ones you trust.',
   ],
   COMMAND: [
-    'Option 6 runs a command of the operating system and shows its output.',
+    'Option 6 runs a command of the operating system in a terminal, and',
+    'then shows its output. Programs such as vi or top work as well.',
+    '',
+    'bash, zsh or another shell opens a terminal to work in; exit ends it.',
     '%name runs a REXX program from a macro folder.',
-    'Esc stops the command.',
+    '',
+    'All keys go to the program: Ctrl+C stops it. Only F2 (split screen)',
+    'and F9 (swap) stay with the editor. A program goes on while you',
+    'work in another screen.',
   ],
   UTILITIES: [
     '1  LIBRARY     Rename or delete one file',

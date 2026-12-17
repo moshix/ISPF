@@ -42,6 +42,23 @@ describe('keys', () => {
     expect(keyAction(press('e', { ctrlKey: true }), true)).toEqual({ type: 'key', key: 'EraseEof' });
   });
 
+  it('gives Ctrl keys to a terminal panel', () => {
+    const raw = (key: string, mac: boolean, more: Partial<KeyPress> = {}): unknown => keyAction(press(key, { ctrlKey: true, ...more }), mac, true);
+    for (const mac of [true, false]) {
+      for (const letter of 'cdzrelwoax[\\]') expect(raw(letter, mac)).toEqual({ type: 'control', letter });
+      expect(raw(' ', mac)).toEqual({ type: 'control', letter: '@' });
+      expect(raw('с', mac, { code: 'KeyC' })).toEqual({ type: 'control', letter: 'c' });
+      expect(raw('Enter', mac)).toEqual({ type: 'key', key: 'Enter' });
+    }
+    expect(raw('v', true)).toEqual({ type: 'control', letter: 'v' });
+    expect(raw('v', false)).toBeUndefined();
+    expect(raw('C', false, { shiftKey: true })).toEqual({ type: 'edit', action: 'copy' });
+    expect(raw('-', false)).toEqual({ type: 'zoom', zoom: 'out' });
+    expect(keyAction(press('c', { metaKey: true }), true, true)).toEqual({ type: 'edit', action: 'copy' });
+    expect(isInputEvent({ type: 'control', letter: 'c' })).toBe(true);
+    for (const letter of ['C', 'cc', '', 3]) expect(isInputEvent({ type: 'control', letter })).toBe(false);
+  });
+
   it('changes the text size on every layout', () => {
     const size = (key: string, code: string, shiftKey = false): unknown => keyAction(press(key, { code, shiftKey, ctrlKey: true }), false);
     for (const [key, code] of [['=', 'Equal'], ['+', 'Equal'], ['+', 'Minus'], ['+', 'NumpadAdd']] as const) expect(size(key, code)).toEqual({ type: 'zoom', zoom: 'in' });

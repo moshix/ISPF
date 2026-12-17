@@ -1,6 +1,5 @@
-import { spawn, type ChildProcess } from 'node:child_process';
 import { access, constants, copyFile, mkdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
-import { platform, userInfo } from 'node:os';
+import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { CommandError, THEMES, themeById, type EditSession, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
 import { decode, fileTarget, libraryPath, listFolder, memberTarget, pathTarget, patternMatcher, resolveTarget, sameFile, type DataSet, type FileEntry, type LibraryConfig, type Settings, type Target } from '@ispf/files';
@@ -10,6 +9,7 @@ import { EditScreen, type EditServices } from './editscreen.ts';
 import { TOPICS, TOPIC_MENU } from './help.ts';
 import { VERSION } from './version.ts';
 import { FormScreen, ListScreen, note, type ListItem, type Navigator, type Screen } from './screen.ts';
+import { ShellScreen } from './shellscreen.ts';
 
 const DEFAULT_KEYS: readonly string[] = ['HELP', 'SPLIT', 'END', 'RETURN', 'RFIND', 'RCHANGE', 'UP', 'DOWN', 'SWAP', 'LEFT', 'RIGHT', 'RETRIEVE'];
 const MAX_OUTPUT = 5_000_000;
@@ -67,7 +67,6 @@ export class App implements AppPort, Navigator {
   private answering = false;
   /** The user stopped a macro, so REXX's own report of that is not shown. */
   private halted = false;
-  private child: ChildProcess | undefined;
   private searching: AbortController | undefined;
   private readonly settings: Settings;
   private readonly runner: MacroRunner;
@@ -195,8 +194,9 @@ export class App implements AppPort, Navigator {
    */
   private split(operand: string, open: boolean): void {
     if (operand && operand !== 'NEW') throw new CommandError('Invalid operand', 'Use SPLIT or SPLIT NEW');
-    const { row } = this.render().cursor;
     const { rows } = this.size;
+    // In a terminal panel the cursor belongs to the program, so the window is halved.
+    const row = this.stack.at(-1) instanceof ShellScreen && !this.view ? Math.floor(rows / 2) : this.render().cursor.row;
     const inside = row >= MIN_PART && row < rows - MIN_PART;
     const from = this.active;
     let other = this.view?.screens.find((l) => l !== from) ?? (this.previous && this.logicals.includes(this.previous) ? this.previous : this.logicals.find((l) => l !== from));
@@ -267,11 +267,13 @@ export class App implements AppPort, Navigator {
       return;
     }
     this.exited = true;
+    for (const s of this.allScreens) if (s instanceof ShellScreen) s.stop();
     this.options.onExit();
   }
 
   selectedText(): string {
     const top = this.stack.at(-1);
+    if (top instanceof ShellScreen) return top.selectedText();
     return top instanceof EditScreen ? top.session.selectedText() : '';
   }
 
@@ -307,7 +309,7 @@ export class App implements AppPort, Navigator {
   handle(event: InputEvent): void {
     if (this.exited) return;
     // Busy can also mean an ordinary key; Escape must not discard the keys typed before it then.
-    const stoppable = this.runner.running || this.child || this.searching || this.prompt;
+    const stoppable = this.runner.running || this.searching || this.prompt;
     if (this.working && stoppable && event.type === 'key' && event.key === 'Escape') {
       this.interrupt();
       return;
@@ -395,16 +397,6 @@ export class App implements AppPort, Navigator {
     this.halted = this.runner.running;
     this.runner.interrupt();
     this.searching?.abort();
-    if (this.child?.pid) {
-      if (platform() === 'win32') spawn('taskkill', ['/pid', String(this.child.pid), '/t', '/f'], { windowsHide: true }).on('error', () => undefined);
-      else {
-        const { pid } = this.child;
-        const stop = (signal: NodeJS.Signals): void => { try { process.kill(-pid, signal); } catch { /* already ended */ } };
-        stop('SIGTERM');
-        const child = this.child;
-        setTimeout(() => { if (this.child === child) stop('SIGKILL'); }, 1000).unref();
-      }
-    }
     // End a PULL as well, so that the macro's panel closes.
     const answer = this.prompt;
     if (answer) { this.prompt = undefined; this.stack.pop(); answer(''); }
@@ -506,6 +498,7 @@ export class App implements AppPort, Navigator {
         top.flushRecovery();
         if (top.target.path && !top.session.readOnly) this.options.state.clearRecovery(top.target.path);
       }
+      if (top instanceof ShellScreen) top.stop();
       this.stack.pop();
     }
     if (path === 'X' || (path === 'RETURN' && this.active.direct)) { this.exit(); return; }
@@ -545,8 +538,8 @@ export class App implements AppPort, Navigator {
 
   // ---------------------------------------------------------------- panels
 
-  private form(spec: Omit<ConstructorParameters<typeof FormScreen>[0], 'pad' | 'insertMode'>): FormScreen {
-    return new FormScreen({ ...spec, pad: () => this.settings.pad, insertMode: () => this.settings.insertMode }, this);
+  private form(spec: Omit<ConstructorParameters<typeof FormScreen>[0], 'pad'>): FormScreen {
+    return new FormScreen({ ...spec, pad: () => this.settings.pad }, this);
   }
 
   private primaryMenu(): Screen {
@@ -630,7 +623,7 @@ export class App implements AppPort, Navigator {
         '',
         ' ENTER KEY         ===> «enter»     (ISPF - Process commands)',
         '                                    (LINE - Start a new line in the data)',
-        ' INSERT MODE       ===> «insert»    (YES or NO - NO types over text)',
+        ' INSERT MODE       ===> «insert»    (YES or NO - for the editor; panels type over)',
         '',
         ' Press [[ENTER]] to save, or [[END]] to leave without saving.',
       ],
@@ -1129,7 +1122,7 @@ export class App implements AppPort, Navigator {
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
-        ' ENTER SYSTEM COMMAND, OR %NAME FOR A REXX PROGRAM:',
+        ' ENTER SYSTEM COMMAND, A SHELL SUCH AS BASH, OR %NAME FOR A REXX PROGRAM:',
         '',
         ' ===> «line__________________________________________________________________»',
         '',
@@ -1140,33 +1133,32 @@ export class App implements AppPort, Navigator {
         if (!line) return;
         const rexx = /^%(\S+)\s*(.*)$/.exec(line);
         if (rexx) { await this.runProgram(rexx[1]!, rexx[2] ?? ''); return; }
-        const { text, status } = await this.shell(line);
-        this.push(EditScreen.text(`OUTPUT - ${line.slice(0, 40)}`, [...text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n'), '', status], this.services));
+        this.shell(line);
       },
     });
   }
 
-  private shell(line: string): Promise<{ text: string; status: string }> {
-    return new Promise((resolve) => {
-      const child = spawn(line, { shell: true, cwd: this.options.cwd, env: programEnvironment(), stdio: ['ignore', 'pipe', 'pipe'], detached: platform() !== 'win32', windowsHide: true });
-      this.child = child;
-      const chunks: Buffer[] = [];
-      let size = 0;
-      const add = (b: Buffer): void => { if (size < MAX_OUTPUT) { chunks.push(b); size += b.length; } };
-      child.stdout.on('data', add);
-      child.stderr.on('data', add);
-      const done = (status: string): void => {
-        this.child = undefined;
-        // Remove color codes; this panel shows plain text.
-        const text = Buffer.concat(chunks).toString('utf8').replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
-        resolve({ text, status: size >= MAX_OUTPUT ? `${status}; the output was cut off at 5 MB` : status });
-      };
-      child.on('error', (e) => done(`*** The command could not run: ${e.message}`));
-      const end = (code: number | null, sig: string | null): void => done(sig ? `*** Stopped (${sig})` : `*** Return code ${code}`);
-      child.on('close', end);
-      // A program left in the background can hold the output open for ever.
-      child.on('exit', (code, sig) => setTimeout(() => { child.stdout.destroy(); child.stderr.destroy(); end(code, sig); }, 300));
-    });
+  /**
+   * Runs a command, or a shell such as bash, in a terminal panel. It does not hold the event
+   * queue, so it goes on while another logical screen is used.
+   */
+  private shell(command: string): void {
+    const shell = ShellScreen.start({
+      command, cwd: this.options.cwd, helper: this.options.helper, env: programEnvironment(),
+      onCopy: (text) => void this.options.clipboard.write(text).catch((e: unknown) => { shell.message = note('Copy failed', String(e), 'error'); this.options.onChange(); }),
+      onChange: () => { if (!this.exited) this.options.onChange(); },
+      onExit: ({ status, text, fullScreen, interactive }) => {
+        // The user may be in another logical screen by now, or have left this one.
+        const stack = this.logicals.find((l) => l.stack.includes(shell))?.stack;
+        if (this.exited || !stack) return;
+        const quiet = fullScreen || interactive;
+        stack.splice(stack.indexOf(shell), 1, ...(quiet ? [] : [EditScreen.text(`OUTPUT - ${command.slice(0, 40)}`, [...text, '', status], this.services)]));
+        const top = stack.at(-1);
+        if (quiet && top) top.message = note(status.replace(/^\*+ */, ''), `${command}: ${status}`);
+        this.options.onChange();
+      },
+    }, this);
+    this.push(shell);
   }
 
   private async runProgram(name: string, args: string): Promise<void> {

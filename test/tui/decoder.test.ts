@@ -109,6 +109,39 @@ describe('kitty protocol', () => {
   }
 });
 
+describe('keys for a terminal panel', () => {
+  const control = (letter: string): DecodedEvent => ({ type: 'control', letter });
+  const raw = (input: string): DecodedEvent[] => {
+    const d = new KeyDecoder();
+    d.raw = true;
+    return d.push(Buffer.from(input));
+  };
+  const cases: [string, unknown[]][] = [
+    ['\x03\x04\x1a\x12\x16\x05\x0c\x0a\x08', [...'cdzrveljh'].map(control)],
+    ['\x00\x1c\x1f', [...'@\\_'].map(control)],
+    ['\r\t\x7f\x1b[Z', [key('Enter'), key('Tab'), key('Backspace'), key('BackTab')]],
+    // Alt+b, and an Escape that is not a prefix for function keys.
+    ['\x1bb', [key('Escape'), text('b')]],
+    ['\x1b3', [key('Escape'), text('3')]],
+    ['\x1bOQ\x1b[20~', [fn(2), fn(9)]],
+    ['\x1b[99;5u\x1b[1089::99;5u\x1b[32;5u\x1b[105;5u', [control('c'), control('c'), control('@'), key('Tab')]],
+    ['\x1b[99;6u\x1b[118;6u', [{ type: 'edit', action: 'copy' }, { type: 'pasteClipboard' }]],
+    ['\x1b[99;9u', [{ type: 'edit', action: 'copy' }]],
+    ['\x1b[27u', [key('Escape')]],
+    ['\x1b[98;3u', [key('Escape'), text('b')]],
+  ];
+  for (const [input, expected] of cases) test(JSON.stringify(input), () => expect(raw(input)).toEqual(expected));
+
+  test('Escape does not wait for a digit', () => {
+    const d = new KeyDecoder();
+    d.raw = true;
+    expect(d.push(Buffer.from('\x1b'))).toEqual([]);
+    expect(d.waitMs).toBe(WAIT.escape);
+    expect(d.expire()).toEqual([key('Escape')]);
+    expect(d.waitMs).toBeUndefined();
+  });
+});
+
 describe('mouse', () => {
   test('down, drag and wheel', () => {
     expect(decode('\x1b[<0;10;5M\x1b[<32;11;6M\x1b[<0;11;6m\x1b[<64;1;1M\x1b[<65;1;1M')).toEqual([

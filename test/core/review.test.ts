@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { decodeBytes, flow } from '@ispf/core';
+import { decodeBytes, flow, frameText } from '@ispf/core';
 import { cmd, lc, open, texts, type } from './helpers.ts';
 
 /** One test for each defect found in the senior review. */
@@ -124,5 +124,27 @@ describe('PROFILE', () => {
     await cmd(s, 'profile');
     expect(s.store.lines.map((l) => l.kind)).toEqual(['prof', 'prof', 'prof', 'prof', 'prof', 'data']);
     expect(s.store.at(4)?.text).toContain('HILITE AUTO....INSERT ON');
+  });
+});
+
+describe('Tab', () => {
+  const press = async (s: ReturnType<typeof open>, key: 'Tab' | 'BackTab' | 'Right'): Promise<string> => {
+    await s.handle({ type: 'key', key }, () => '');
+    return `${s.cursor.zone} ${s.cursor.id === s.store.at(0)?.id ? 'first' : s.cursor.id}`;
+  };
+  it('goes from the command line to SCROLL and then to the first line, not to TOP OF DATA', async () => {
+    const s = open(['a', 'b']);
+    expect([await press(s, 'Tab'), await press(s, 'Tab'), await press(s, 'Tab')]).toEqual(['scroll 0', 'lc first', 'text first']);
+    expect([await press(s, 'BackTab'), await press(s, 'BackTab')]).toEqual(['lc first', 'cmd 0']);
+  });
+  it('line commands always replace the number, and the cursor shows that', async () => {
+    const s = open(['a']);
+    expect(s.render().insertMode).toBe(true);
+    for (const key of ['Tab', 'Tab', 'Right', 'Right', 'Right'] as const) await press(s, key);
+    expect(s.render().insertMode).toBe(false);
+    await s.handle({ type: 'text', text: 'I5' }, () => '');
+    expect(frameText(s.render())[3]).toContain('000I51 a');
+    await press(s, 'Tab');
+    expect(s.render().insertMode).toBe(true);
   });
 });

@@ -22,7 +22,7 @@ export default {
   npmRebuild: false,
   publish: null,
   artifactName: '${name}-${version}-${os}-${arch}.${ext}',
-  // The REXX helper is a program of its own, so it cannot be inside the asar archive.
+  // The REXX and terminal helpers are programs of their own, so they cannot be inside the asar archive.
   extraResources: [{ from: 'dist/native/${os}-${arch}', to: 'native' }],
   electronFuses: {
     runAsNode: false,

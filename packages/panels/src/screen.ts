@@ -96,7 +96,6 @@ export interface FormSpec {
   readonly values?: Readonly<Record<string, string>>;
   readonly focus?: string;
   readonly pad?: () => string;
-  readonly insertMode?: () => boolean;
   /** Enter was pressed. `command` is the command or option field, already checked for navigation. */
   readonly submit: (form: FormScreen, command: string) => Promise<void>;
 }
@@ -110,11 +109,11 @@ export class FormScreen implements Screen {
   private readonly inputs = new Map<string, TextField>();
   private readonly texts: { row: number; col: number; text: string; strong: boolean }[] = [];
   private active: string;
-  private insertMode: boolean;
+  /** Typing replaces text on panels, as on z/OS; the Insert key changes it until the panel closes. */
+  private insertMode = false;
 
   constructor(private readonly spec: FormSpec, private readonly nav: Navigator) {
     this.topic = spec.topic;
-    this.insertMode = spec.insertMode?.() ?? true;
     spec.rows.forEach((line, i) => {
       if (typeof line === 'string') this.parse(line, i + 1);
       else this.texts.push({ row: i + 1, col: 0, text: line.plain, strong: true });
@@ -218,7 +217,11 @@ export class FormScreen implements Screen {
     this.message = undefined;
     this.showLong = false;
     const command = this.get('cmd');
-    if (command && (await this.nav.command(command))) return;
+    if (command && (await this.nav.command(command))) {
+      // Coming back with SWAP or END must not show the old command again.
+      this.set('cmd', '');
+      return;
+    }
     await this.spec.submit(this, command);
   }
 
@@ -389,7 +392,7 @@ export class ListScreen<T extends ListItem> implements Screen {
 
   private typeText(text: string): void {
     const item = this.items[this.row];
-    if (!item) { this.command.insert(text, true, 60); return; }
+    if (!item) { this.command.insert(text, false, 60); return; }
     const value = text.slice(0, 1).toUpperCase();
     if (value.trim()) this.marks.set(item.name, value);
     else this.marks.delete(item.name);

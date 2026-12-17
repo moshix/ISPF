@@ -39,7 +39,7 @@ esac
 step "Checking prerequisites"
 command -v node >/dev/null || fail "Node.js is missing (https://nodejs.org)"
 command -v npm >/dev/null || fail "npm is missing"
-command -v zig >/dev/null || fail "zig is missing; it compiles the REXX helper for each system (macOS: brew install zig)"
+command -v zig >/dev/null || fail "zig is missing; it compiles the two small helper programs for each system (macOS: brew install zig)"
 node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)' \
   || fail "Node.js 22.12 or later is needed, found $(node --version)"
 case " $targets " in
@@ -63,8 +63,9 @@ node scripts/bundle-desktop.mjs
 
 # helper <folder name used by electron-builder> <zig target> [suffix]
 helper() {
-  step "Compiling the REXX helper for $1"
+  step "Compiling the REXX and terminal helpers for $1"
   sh native/regina-helper/build.sh "apps/desktop/dist/native/$1/ispf-rexx${3:-}" "$2"
+  sh native/pty-helper/build.sh "apps/desktop/dist/native/$1/ispf-pty${3:-}" "$2"
 }
 
 # Without this, electron-builder would look for certificates in the keychain.

@@ -143,8 +143,8 @@ describe('application', () => {
     writeFileSync(join(d.dir, 'x.txt'), 'one\nNEEDLE here\n');
     await d.enter('6');
     await d.enter('echo hello');
+    await expect.poll(() => d.text, { timeout: 8000 }).toContain('Return code 0');
     expect(d.text).toContain('hello');
-    expect(d.text).toContain('Return code 0');
     await d.enter('=3.14');
     await d.send('needle', d.key('Tab'), d.key('EraseEof'), d.dir, d.key('Enter'));
     expect(d.text).toContain('x.txt:2');
@@ -248,7 +248,7 @@ describe('application', () => {
     const d = new Driver();
     writeFileSync(join(d.dir, 'f.txt'), 'abc\n');
     await d.app.openFile('f.txt');
-    await d.send(d.key('Tab'), d.key('Tab'), d.key('Down'), d.key('Tab'));
+    await d.send(d.key('Tab'), d.key('Tab'), d.key('Tab'));
     for (let i = 0; i < 10; i++) { await d.send('x'); await new Promise((r) => setTimeout(r, 200)); }
     expect(d.state.findRecovery(join(d.dir, 'f.txt'))).toHaveLength(1);
   });
@@ -319,17 +319,6 @@ describe('application', () => {
     await d.send(d.key('Down'), d.key('Down'), 'D', d.key('Enter'));
     expect(d.text).toMatch(/FILE: {4}«name»/);
     expect(d.text).toMatch(/FOLDER: {2}\.\.\..*\/\[\[x\]\]/);
-  });
-
-  it('stops a system command that ignores the first signal', async () => {
-    const d = new Driver();
-    await d.enter('6');
-    d.app.handle({ type: 'text', text: "trap '' TERM; while :; do sleep 0.1; done" });
-    d.app.handle(d.key('Enter'));
-    await new Promise((r) => setTimeout(r, 300));
-    d.app.handle(d.key('Escape'));
-    await new Promise((r) => setTimeout(r, 1800));
-    expect(d.text).toContain('Stopped (SIGKILL)');
   });
 
   it('search does not follow links to folders', async () => {

@@ -924,8 +924,14 @@ export class EditSession {
     const line = this.store.at(this.cursorIndex());
     if (c.zone === 'lc' && line && !line.excluded) { this.cursor = { zone: 'text', id: c.id, col: this.left }; return; }
     const from = c.zone === 'scroll' ? -1 : this.screenPosition().row - 2;
-    const next = this.layout.slice(from + 1).find((r) => !['hex', 'ruler', 'empty'].includes(r.type));
+    const next = this.layout.slice(from + 1).find((r) => this.isTabStop(r));
     this.cursor = next ? { zone: 'lc', id: this.idAt(next), col: 0 } : { zone: 'cmd', id: 0, col: 0 };
+  }
+
+  /** Tab skips the stars at TOP OF DATA, unless a file without lines has no other place for a command. */
+  private isTabStop(row: (typeof this.layout)[number]): boolean {
+    if (['hex', 'ruler', 'empty'].includes(row.type)) return false;
+    return this.idAt(row) !== TOP_ID || !this.store.length;
   }
 
   private backTab(): void {
@@ -934,7 +940,7 @@ export class EditSession {
     if (c.zone === 'text') { this.cursor = { zone: 'lc', id: c.id, col: 0 }; return; }
     if (c.zone === 'scroll') { this.cursor = { zone: 'cmd', id: 0, col: 0 }; return; }
     const from = c.zone === 'cmd' ? this.layout.length : this.screenPosition().row - 2;
-    const previous = this.layout.slice(0, from).reverse().find((r) => !['hex', 'ruler', 'empty'].includes(r.type));
+    const previous = this.layout.slice(0, from).reverse().find((r) => this.isTabStop(r));
     if (!previous) this.cursor = { zone: 'cmd', id: 0, col: 0 };
     else this.cursor = { zone: previous.type === 'line' ? 'text' : 'lc', id: this.idAt(previous), col: previous.type === 'line' ? this.left : 0 };
   }
@@ -984,7 +990,7 @@ export class EditSession {
     if (!line) return;
     this.checkpoint(`type${line.id}`);
     const at = charAt(line.text, this.cursor.col)[0];
-    const overtype = !this.insertMode || line.kind === 'bnds' || line.kind === 'tabs';
+    const overtype = !this.insertMode || !this.insertsHere();
     const base = line.text.padEnd(at);
     const next = base.slice(0, at) + text + (overtype ? base.slice(charAt(base, at + text.length - 1)[1]) : base.slice(at));
     if (this.profile.lrecl && next.trimEnd().length > this.profile.lrecl && line.kind !== 'bnds') {
@@ -994,6 +1000,14 @@ export class EditSession {
     this.setText(index, next);
     this.cursor.col = at + text.length;
     this.showColumn(this.cursor.col);
+  }
+
+  /** False where typing always replaces: line commands, the scroll amount, and BOUNDS and TABS lines. */
+  private insertsHere(): boolean {
+    const { zone } = this.cursor;
+    if (zone === 'cmd') return true;
+    const kind = this.store.at(this.cursorIndex())?.kind;
+    return zone === 'text' && kind !== 'bnds' && kind !== 'tabs';
   }
 
   private typeLineCommand(text: string): void {
@@ -1206,7 +1220,7 @@ export class EditSession {
 
     if (this.showLong && this.message) g.put(2, 1, this.message.long.padEnd(this.cols - 1), white);
     const p = this.screenPosition();
-    return g.frame(this.cursor.zone === 'cmd' ? { row: 1, col: p.col - shift } : p, `${this.name} - ISPF`, { insertMode: this.insertMode, alarm: this.alarm });
+    return g.frame(this.cursor.zone === 'cmd' ? { row: 1, col: p.col - shift } : p, `${this.name} - ISPF`, { insertMode: this.insertMode && this.insertsHere(), alarm: this.alarm });
   }
 
   private findMatcher(): ((text: string) => [number, number][]) | undefined {

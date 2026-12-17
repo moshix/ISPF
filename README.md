@@ -1,6 +1,6 @@
 # ISPF Editor
 
-Version 0.2
+Version 0.3
 
 An editor for ordinary files on macOS, Linux and Windows that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It runs in a window or in a terminal. It needs no mainframe and no 3270 emulator.
 
@@ -14,8 +14,8 @@ Download the file for your system, or [build it](#build-it-yourself).
 
 | System | File in `bin/` | How to install |
 |---|---|---|
-| macOS, Apple silicon | `ispf-editor-0.2.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
-| macOS, Intel | `ispf-editor-0.2.0-mac-x64.dmg` | The same |
+| macOS, Apple silicon | `ispf-editor-0.3.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
+| macOS, Intel | `ispf-editor-0.3.0-mac-x64.dmg` | The same |
 | Linux, amd64 | `.deb`, `.AppImage` or `.tar.gz` | `sudo apt install ./<file>.deb`, or make the AppImage executable and start it |
 | Windows, amd64 | `...-setup.exe`, `...-portable.exe` or `.zip` | Run the setup, or start the portable file directly |
 
@@ -24,15 +24,18 @@ This release is not signed, so macOS and Windows warn you the first time:
 - **macOS:** open the app once, then choose **Open Anyway** in System Settings, Privacy & Security.
 - **Windows:** choose **More info**, then **Run anyway**.
 
+To update, quit the running editor first (Cmd+Q on macOS). macOS ends a program whose files are replaced while it runs.
+
 ### Terminal version
 
-This needs [Node.js](https://nodejs.org) 22.12 or later and a C compiler, which builds the small REXX helper. In the project folder:
+This needs [Node.js](https://nodejs.org) 22.12 or later and a C compiler, which builds two small helpers. In the project folder:
 
 ```sh
-npm ci
-npm run build
+./build_cmd.sh  # builds the terminal version into dist/
 npm link        # makes the ispf command available everywhere
 ```
+
+Without `npm link`, start it with `node dist/ispf.mjs`.
 
 ### REXX, for macros
 
@@ -209,7 +212,7 @@ To see the mechanism work, enter the path of the sample engine itself. It runs o
 
 ## Differences from ISPF
 
-- Typing inserts text instead of replacing it. `PROFILE INSERT OFF` changes this for a file type, option 0.1 for all others, and the Insert key for the moment.
+- In the editor, typing inserts text instead of replacing it; on the panels it replaces, as on z/OS. `PROFILE INSERT OFF` changes this for a file type, option 0.1 for all others, and the Insert key for the moment.
 - Enter runs the commands on the screen, as in ISPF. Option 0.1 can make it start a new line instead.
 - CAPS, NUMBER and STATS are off at first, because they would change ordinary source files. RECOVERY is on.
 - A `;` inside quotes is text and does not separate commands.
@@ -224,9 +227,10 @@ The line commands TE, HX, AK, BK and OK, COMPARE, HIDE, MOVE, line renumbering, 
 ```sh
 ./build.sh              # macOS, Linux amd64 and Windows
 ./build.sh linux        # or only mac, linux or windows
+./build_cmd.sh          # only the terminal version, into dist/
 ```
 
-The results are in `bin/`. It needs Node.js 22.12 or later and [zig](https://ziglang.org) (`brew install zig`). The macOS version can only be built on a Mac.
+The window version goes to `bin/`. It needs Node.js 22.12 or later and [zig](https://ziglang.org) (`brew install zig`). The macOS version can only be built on a Mac.
 
 For development: `npm run check` runs the type check, lint and tests, and `npm run desktop` starts the window version from source.
 
