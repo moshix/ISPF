@@ -74,6 +74,7 @@ export class MacroRunner {
     if (this.level === 0) this.abort = new AbortController();
     const signal = this.abort!.signal;
     const before = s.store.snapshot();
+    const picked = s.picked.save();
     const savedLabels = new Map(s.macroLabels);
     const level = ++this.level;
     s.macroLevel = level;
@@ -117,7 +118,10 @@ export class MacroRunner {
     } catch (e) {
       if (signal.aborted) {
         // The outermost macro undoes the work of all levels.
-        if (level === 1) s.store.restore(before);
+        if (level === 1) {
+          s.store.restore(before);
+          s.picked.restore(picked);
+        }
         throw new CommandError('Macro interrupted', `Macro ${name} was stopped and its changes were undone`);
       }
       if (e instanceof MacroAbort) throw new CommandError(`Macro ${name} stopped`, e.message, 20);

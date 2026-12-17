@@ -19,7 +19,7 @@ const pad = (n: number, width = 6): string => String(n).padStart(width, '0');
 const onOff = (b: boolean): string => (b ? 'ON' : 'OFF');
 const KINDS: Readonly<Record<string, LineKind>> = { DATALINE: 'data', NOTELINE: 'note', MSGLINE: 'msg', INFOLINE: 'info' };
 /** Settings that a macro may assign with the syntax KEY = value, by running the command KEY value. */
-const COMMAND_KEYS = new Set(['CAPS', 'HEX', 'NULLS', 'TABS', 'RECOVERY', 'AUTOSAVE', 'BOUNDS', 'HILITE', 'PROFILE', 'IMACRO']);
+const COMMAND_KEYS = new Set(['CAPS', 'HEX', 'NULLS', 'TABS', 'RECOVERY', 'AUTOSAVE', 'BOUNDS', 'HILITE', 'SHOWBLOCKS', 'PROFILE', 'IMACRO']);
 const FIXED: Readonly<Record<string, Values>> = {
   NUMBER: ['OFF', 'NONUMBER'], STATS: ['OFF'], PACK: ['OFF'], AUTONUM: ['OFF'], AUTOLIST: ['OFF', 'NOPRINT'], NOTES: ['ON'],
   RMACRO: ['NONE'], SETUNDO: ['STORAGE'], VERSION: ['01'], LEVEL: ['00'], SCAN: ['ON'], SAVE_LENGTH: ['0'], BLKSIZE: ['00000'],
@@ -92,6 +92,8 @@ export class MacroContext {
     if (assign && (COMMAND_KEYS.has(verb) || verb in FIXED || ['LINE', 'LINE_AFTER', 'LINE_BEFORE', 'CURSOR', 'LABEL', 'XSTATUS', 'MASKLINE', 'TABSLINE', 'USER_STATE', 'DATA_CHANGED', 'DISPLAY_COLS'].includes(verb))) {
       return this.assign(verb, assign[2] ?? '', assign[3] ?? '', c);
     }
+    // Line commands that the user typed are for the lines on the screen, so they run before the first change.
+    if (['INSERT', 'SHIFT', 'TFLOW', 'TSPLIT'].includes(verb)) this.needProcess();
     switch (verb) {
       case 'INSERT': {
         const [ref = '', count = '1'] = rest.split(/\s+/);
@@ -265,6 +267,7 @@ export class MacroContext {
       case 'BOUNDS': return ok(pad(p.left, 3), pad(p.right || p.lrecl || 255, 3));
       case 'IMACRO': return ok(p.imacro || 'NONE');
       case 'HILITE': return ok(onOff(p.hilite !== 'OFF'), s.language);
+      case 'SHOWBLOCKS': return ok(onOff(p.showBlocks));
       case 'PROFILE': return ok(p.name, p.locked ? 'LOCK' : 'UNLOCK');
       case 'MASKLINE': return ok(p.maskLine);
       case 'TABSLINE': return ok(p.tabsLine);

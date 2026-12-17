@@ -2,10 +2,13 @@ import type { InputEvent, Message, ScreenFrame } from '@ispf/core';
 import { note, type FormScreen, type Navigator, type Screen } from './screen.ts';
 import { ShellScreen, type ShellOptions } from './shellscreen.ts';
 
-/** First output row, and the same on a low screen, where only the input rows are kept. */
-const OUTPUT_ROW = 9;
-const LOW_OUTPUT_ROW = 6;
+/** In a lower window, or a part of one, only the input rows are kept above the output. */
 const LOW_SCREEN = 16;
+/** The title, the command line and the field for the command, and the output rows that stay free with them. */
+const LEAST_FORM = 3;
+const LEAST_OUTPUT = 3;
+/** Rows of the form in a low window when there is room for them. */
+const LOW_FORM = 6;
 
 /**
  * Option 6: the command entry panel with the output of the last command below it.
@@ -18,7 +21,8 @@ export class CommandScreen implements Screen {
   /** Commands for RETRIEVE, the newest first, and the one shown last. */
   private readonly history: string[] = [];
   private shown = -1;
-  private outputRow = OUTPUT_ROW;
+  /** First output row of the last screen. */
+  private outputRow = 0;
   /** The mouse button went down in the output, so dragging belongs to it. */
   private selecting = false;
 
@@ -79,18 +83,22 @@ export class CommandScreen implements Screen {
       this.outputRow = 0;
       return output.render(rows, cols);
     }
-    this.outputRow = rows < LOW_SCREEN ? LOW_OUTPUT_ROW : OUTPUT_ROW;
-    const frame = this.form.render(rows, cols);
-    const height = rows - this.outputRow;
-    if (!output || height < 1) return frame;
-    const below = output.render(height, cols);
+    const whole = this.form.render(rows, cols);
+    this.outputRow = rows;
+    if (!output) return whole;
+    // In a narrow window the text of the form needs more rows, and the output starts below them.
+    const full = this.form.height + 1;
+    const low = rows < LOW_SCREEN || full > rows / 2;
+    this.outputRow = low ? Math.max(LEAST_FORM, Math.min(LOW_FORM, rows - LEAST_OUTPUT)) : full;
+    const frame = low ? this.form.render(this.outputRow, cols, false) : whole;
+    const below = output.render(rows - this.outputRow, cols);
     const top = frame.lines.slice(0, this.outputRow);
-    if (rows >= LOW_SCREEN && output.more) {
+    if (!low && output.more) {
       // The row above the output is empty; it tells where more lines are.
       top[this.outputRow - 1] = [{ text: `MORE: ${output.more} `.padStart(cols), fg: 'white', input: false, reverse: false }];
     }
     const lines = [...top, ...below.lines];
-    if (!output.running) return { ...frame, lines };
+    if (!output.running) return { ...frame, rows, lines };
     return { ...below, rows, lines, title: frame.title, cursor: { row: below.cursor.row + this.outputRow, col: below.cursor.col } };
   }
 

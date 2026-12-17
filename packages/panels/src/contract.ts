@@ -15,6 +15,8 @@ export interface AppOptions {
     read(): Promise<string | undefined>;
     write(text: string): Promise<void>;
   };
+  /** For tests: the folder of the API key and the AI conversations, the key of the environment, and the address of the service. */
+  readonly ai?: { readonly folder?: string; readonly environmentKey?: string; readonly baseUrl?: string };
   /** The screen changed: call render() again. */
   onChange(): void;
   /** The user left the application. */
@@ -25,9 +27,14 @@ export interface OpenOptions {
   readonly browse?: boolean;
   /** The name is an exact path from the system: blanks and quotes belong to it. */
   readonly exact?: boolean;
-  /** 1-based position for --goto. */
+  /** 1-based position for --goto and +LINE. The line is highlighted. */
   readonly line?: number;
   readonly col?: number;
+}
+
+export interface FileToOpen {
+  readonly name: string;
+  readonly options?: OpenOptions;
 }
 
 /** What a front end may use. The App class in app.ts implements this. */
@@ -36,8 +43,12 @@ export interface AppPort {
   start(): void;
   /** Edits a file directly; leaving the editor then ends the application. */
   openFile(name: string, options?: OpenOptions): Promise<void>;
-  /** Window or terminal size. The frame can be smaller or larger when the user chose a fixed size. */
+  /** Edits two files one above the other, with the dividing line in the middle of the window. */
+  openTwo(upper: FileToOpen, lower: FileToOpen): Promise<void>;
+  /** Window or terminal size. The frame is smaller when the user chose a smaller fixed size, and larger only below the smallest size of a panel. */
   resize(rows: number, cols: number): void;
+  /** The fixed size that the user chose, also when the window has less room. Undefined when the panels follow the window. */
+  readonly fixedSize: { readonly rows: number; readonly cols: number } | undefined;
   /** Queues one event. Never throws. Escape interrupts a running macro or command. */
   handle(event: InputEvent): void;
   render(): ScreenFrame;
@@ -47,7 +58,7 @@ export interface AppPort {
   hasUnsavedChanges(): boolean;
   /** True while a command runs or typed keys wait, so hasUnsavedChanges() may still change. */
   readonly busy: boolean;
-  /** A system command of option 6 is still running; leaving the application would end it. */
+  /** A system command of option 6 or a request to the AI is still running; leaving the application would end it. */
   readonly commandRunning: boolean;
   /** Path and mode of the file on the visible panel; undefined on other panels. */
   readonly currentFile: { readonly path: string; readonly browse: boolean } | undefined;

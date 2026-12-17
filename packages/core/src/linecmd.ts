@@ -1,4 +1,5 @@
 import { CommandError } from './search.ts';
+import { PICK } from './picked.ts';
 import { BOTTOM_ID, TOP_ID, commandText, type EditSession } from './session.ts';
 import type { EditLine } from './store.ts';
 import { columnShift, overlay } from './text.ts';
@@ -13,14 +14,15 @@ export interface Marks {
 /** Block spellings and the single command each one stands for. */
 const BLOCKS: Readonly<Record<string, string>> = {
   DD: 'D', RR: 'R', CC: 'C', MM: 'M', OO: 'O', XX: 'X', UCC: 'UC', UCUC: 'UC', LCC: 'LC', LCLC: 'LC',
-  MDD: 'MD', MDMD: 'MD', '((': '(', '))': ')', '<<': '<', '>>': '>',
+  MDD: 'MD', MDMD: 'MD', '((': '(', '))': ')', '<<': '<', '>>': '>', [PICK.block]: PICK.line,
 };
 const ALIASES: Readonly<Record<string, string>> = {
   COL: 'COLS', BND: 'BOUNDS', BNDS: 'BOUNDS', BOU: 'BOUNDS', BOUND: 'BOUNDS', TAB: 'TABS',
 };
-const SINGLES = new Set(['I', 'D', 'R', 'C', 'M', 'A', 'B', 'O', 'X', 'F', 'L', 'S', '(', ')', '<', '>', 'UC', 'LC', 'TF', 'TS', 'BOUNDS', 'COLS', 'MASK', 'TABS', 'MD']);
+const SINGLES = new Set(['I', 'D', 'R', 'C', 'M', 'A', 'B', 'O', 'X', 'F', 'L', 'S', '(', ')', '<', '>', 'UC', 'LC', 'TF', 'TS', 'BOUNDS', 'COLS', 'MASK', 'TABS', 'MD', PICK.line]);
 const LATER = new Set(['TE', 'HX', 'HXX', 'AK', 'BK', 'OK', 'OOK']);
 const SHIFTS = new Set(['(', ')', '<', '>']);
+const SHOWS = new Set(['F', 'L', 'S']);
 const CHANGES = new Set(['I', 'D', 'R', 'O', '(', ')', '<', '>', 'UC', 'LC', 'TF', 'TS', 'MD', 'M', 'C', 'A', 'B']);
 
 interface Entry {
@@ -106,7 +108,7 @@ export function processLineCommands(s: EditSession): { ok: boolean; inserted: bo
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]!;
     if (!e.block) {
-      const counted = ['D', 'R', 'C', 'M', 'O', 'X', 'UC', 'LC', 'MD'].includes(e.cmd);
+      const counted = ['D', 'R', 'C', 'M', 'O', 'X', 'UC', 'LC', 'MD', PICK.line].includes(e.cmd);
       // TF owns its whole paragraph, so another command inside it is a conflict.
       const to = e.index < 0 ? e.index : e.cmd === 'TF' ? e.index + Math.max(1, s.paragraphAt(e.index)) - 1 : rangeEnd(s, e.index, counted && e.cmd !== 'R' ? e.n : undefined);
       ops.push({ cmd: e.cmd, from: e.index, to, n: e.n, keys: [e.id] });
@@ -145,8 +147,20 @@ export function processLineCommands(s: EditSession): { ok: boolean; inserted: bo
   // Remember lines by identity: earlier commands change the positions of later ones.
   const ids = (o: Operation): number[] => s.store.lines.slice(Math.max(0, o.from), o.to + 1).map((l) => l.id);
   const planned = ops.map((o) => ({ ...o, ids: ids(o) }));
+  // All picks of one Enter make one selection, which may have gaps and replaces the old one.
+  const picks = planned.filter((o) => o.cmd === PICK.line);
+  for (const o of picks) {
+    if (!s.store.lines.slice(o.from, o.to + 1).some(isText)) throw at(s, o.keys[0]!, 'Invalid line command', `${o.cmd} can only be used on data lines`);
+  }
+  // Checked before anything runs, so that a refused Enter keeps the old selection and the data.
+  for (const o of planned) {
+    if (SHOWS.has(o.cmd) && !s.store.at(o.from)?.excluded) throw at(s, o.keys[0]!, 'Invalid line command', `${o.cmd} can only be used on excluded lines`);
+  }
+  if (picks.length) s.picked.set(...picks.map((o) => o.ids));
+  for (const o of picks) for (const k of o.keys) s.lineCommands.delete(k);
   let inserted = false;
   for (const o of planned) {
+    if (o.cmd === PICK.line) continue;
     if (sources.some((x) => x.keys === o.keys) || dests.some((x) => x.keys === o.keys)) continue;
     inserted = run(s, o.cmd, o.ids, o.n) || inserted;
     for (const k of o.keys) s.lineCommands.delete(k);
@@ -165,6 +179,11 @@ export function processLineCommands(s: EditSession): { ok: boolean; inserted: bo
     if (dest.cmd !== 'O') s.marks.dest = { id: dest.keys[0]!, after: dest.cmd === 'A', count: dest.n ?? 1, key: dest.keys[0]! };
   }
   if (halfBlock) s.marks.pending = 'Block command incomplete';
+  // A command that waits for its other half, and a message about a problem, are more important.
+  if (picks.length && !s.marks.pending && !s.message) {
+    const text = s.picked.summary();
+    s.setMessage(text, `${text}. Used by AI, CUT, CREATE, REPLACE and SORT. RESET ends it.`);
+  }
   return { ok: true, inserted };
 }
 
@@ -205,7 +224,10 @@ function overlayLines(s: EditSession, sourceIds: readonly number[], targetIds: r
     const i = s.store.indexOf(id);
     const target = s.store.at(i);
     if (!isText(target)) continue;
-    s.store.update(i, { text: overlay(target.text, sources[k++ % sources.length]!.text, s.bounds) });
+    const source = sources[k++ % sources.length]!;
+    s.store.update(i, { text: overlay(target.text, source.text, s.bounds) });
+    // A blank line that only has text of another one now is not what the user picked.
+    if (s.picked.has(id)) s.picked.follow([{ line: target, from: [target, { id: source.id, text: overlay('', source.text, s.bounds) }] }]);
   }
   if (move) {
     // A source that was not used for the overlay stays, so that no text is lost.
@@ -254,7 +276,6 @@ function run(s: EditSession, cmd: string, wanted: readonly number[], n: number |
       for (const id of ids) store.update(store.indexOf(id), { excluded: true });
       return false;
     case 'F': case 'L': case 'S':
-      if (!store.at(first)?.excluded) throw at(s, ids[0] ?? 0, 'Invalid line command', `${cmd} can only be used on excluded lines`);
       showExcluded(s, cmd, ids, n ?? 1);
       return false;
     case '(': each((t) => columnShift(t, -(n ?? 2), s.bounds)); return false;

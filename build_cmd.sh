@@ -35,9 +35,14 @@ command -v zig >/dev/null || fail "zig is missing; it compiles the two small hel
 if [ ! -x node_modules/.bin/esbuild ] || [ ! -x node_modules/.bin/tsc ] || [ ! -d node_modules/postject ]; then
   npm ci
 fi
+. scripts/source-tree.sh
+rm -f dist/.source
+built=$(source_tree)
 npm run --silent typecheck
 npm run --silent build
 node scripts/standalone.mjs
+# For release.sh. Files that changed during the build may or may not be in it, so then nothing is recorded.
+if [ -n "$built" ] && [ "$(source_tree)" = "$built" ]; then echo "$built" > dist/.source; fi
 
 echo
 echo "$(dist/ispf --version) is ready. Start it with: $PWD/dist/ispf"

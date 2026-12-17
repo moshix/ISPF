@@ -47,7 +47,7 @@ function draw(): void {
   // Before the first resize the window does not know its size yet.
   if (!app || !size) return;
   const frame = app.render();
-  const message: FrameMessage = { frame, theme: app.theme, fixed: state.settings.screen !== 'ADAPT' };
+  const message: FrameMessage = { frame, theme: app.theme, fixed: app.fixedSize };
   port?.postMessage(message);
   if (frame.alarm && mayBeep) {
     mayBeep = false;

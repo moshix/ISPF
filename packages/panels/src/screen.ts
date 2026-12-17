@@ -1,4 +1,5 @@
-import { Grid, clusterEnd, clusterStart, columnMap, fieldShift, isPlain, keepStart, messageText, padColumns, sliceColumns, textColumns, typeInto, type Color, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { Grid, LongText, clusterEnd, clusterStart, columnMap, drawCommandLine, drawTitleRow, fieldShift, isPlain, keepEnd, keepStart, messageText, messageWidth, padColumns, sliceColumns, textColumns, typeInto, type Color, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { layoutForm, type FieldSpec, type FormLayout, type FormRow } from './formlayout.ts';
 
 /** One panel on the application's stack. */
 export interface Screen {
@@ -17,35 +18,38 @@ export interface Navigator {
   readonly keyCommand: (n: number) => string;
   /** Handles =x.y, END, RETURN, HELP, THEME and similar. False when it is not such a command. */
   command(text: string): Promise<boolean>;
-  back(): void;
+  /** Closes the panel on top. The message is for the one below it. */
+  back(message?: Message): void;
   push(screen: Screen): void;
   isTop(screen: Screen): boolean;
-}
-
-export interface FieldSpec {
-  readonly id: string;
-  readonly row: number;
-  readonly col: number;
-  readonly width: number;
-  readonly fg: Color;
+  /** The frame that is being made is not shown, or not completely, so nothing in it counts as read. */
+  readonly measuring: boolean;
+  /** The window is smaller than the smallest frame, so only the part around the cursor is shown. */
+  readonly tooSmall: boolean;
 }
 
 export const note = (short: string, long = short, severity: Message['severity'] = 'info'): Message => ({ short, long, severity });
 
 /** Puts a panel title in the middle of a line of dashes, as ISPF does. */
 export function titleLine(title: string, cols: number): string {
-  const text = `  ${title}  `;
   const width = cols - 1;
+  // In a narrow window the dashes go first, then the end of the title.
+  const text = textColumns(title) + 6 <= width ? `  ${title}  ` : ` ${keepStart(title, width - 4)} `;
   const side = Math.max(1, Math.floor((width - textColumns(text)) / 2));
   return ` ${padColumns('-'.repeat(side) + text, width, '-')}`;
 }
 
-/** Draws the title row with the message in its right corner. */
-export function drawTitle(g: Grid, title: string, message: Message | undefined): void {
-  g.put(0, 0, titleLine(title, g.cols), { fg: 'white' });
-  if (!message) return;
-  const text = ` ${messageText(keepStart(message.short, 36))} `;
-  g.put(0, g.cols - textColumns(text), text, { fg: 'white' });
+/** Draws the title row with the message in its right corner, or `sign` when there is no message. */
+export function drawTitle(g: Grid, title: string, message: Message | undefined, sign = ''): void {
+  const text = message ? ` ${messageText(keepStart(message.short, messageWidth(g.cols)))} ` : sign;
+  const room = g.cols - textColumns(text);
+  const width = textColumns(title);
+  // The message is more important than the place of the title, and than the title itself.
+  if (text && Math.floor((g.cols + width) / 2) + 3 > room) {
+    const left = room >= 8 ? ` - ${keepStart(title, room - 5)} ` : '';
+    g.put(0, 0, sliceColumns(left, 0, room, room >= 8 ? '-' : ' '), { fg: 'white' });
+  } else g.put(0, 0, titleLine(title, g.cols), { fg: 'white' });
+  if (text) g.put(0, room, text, { fg: 'white' });
 }
 
 /** A single-line text field with a cursor, shared by all panels. */
@@ -96,57 +100,53 @@ export interface FormSpec {
   readonly title: string;
   readonly topic: string;
   /**
-   * Panel rows below the title. `«name____»` is an input field as wide as its markup;
-   * `«name:green__»` sets a color. `[[text]]` is emphasized. A row in an object is
-   * shown as it is: use it for file names and other text that may contain markup.
+   * Panel rows below the title, written for 80 columns: see FormRow. The layout fits them to
+   * the window. A panel that needs other rows in a narrow window gives a function of the width.
+   * It must have the same fields for every width.
    */
-  readonly rows: readonly (string | { readonly plain: string })[];
+  readonly rows: readonly FormRow[] | ((cols: number) => readonly FormRow[]);
   readonly values?: Readonly<Record<string, string>>;
   readonly focus?: string;
   readonly pad?: () => string;
+  /** Fields that show an asterisk for each character, for passwords and keys. */
+  readonly secret?: readonly string[];
   /** Enter was pressed. `command` is the command or option field, already checked for navigation. */
   readonly submit: (form: FormScreen, command: string) => Promise<void>;
 }
 
-/** A fill-in panel: fixed text and input fields. */
+/** A narrower window has only + and - to tell that there are more rows. */
+const NARROW = 36;
+/** The size for which a panel is laid out before it was drawn. */
+const USUAL = { rows: 24, cols: 80 } as const;
+
+/** A fill-in panel: fixed text and input fields. What was typed does not depend on the size of the window. */
 export class FormScreen implements Screen {
   readonly topic: string;
   message: Message | undefined;
-  private showLong = false;
-  private readonly fields: FieldSpec[] = [];
+  private readonly long = new LongText();
+  /** Where everything is in the window that was drawn last. */
+  private layout: FormLayout;
+  private size: { readonly rows: number; readonly cols: number } = USUAL;
   private readonly inputs = new Map<string, TextField>();
-  private readonly texts: { row: number; col: number; text: string; strong: boolean }[] = [];
   private active: string;
   /** Typing replaces text on panels, as on z/OS; the Insert key changes it until the panel closes. */
   private insertMode = false;
+  /** Rows below the command line that are out of view in a low window. */
+  private hiddenRows = 0;
+  /** First visible column of the active field. */
+  private shift = 0;
 
   constructor(private readonly spec: FormSpec, private readonly nav: Navigator) {
     this.topic = spec.topic;
-    spec.rows.forEach((line, i) => {
-      if (typeof line === 'string') this.parse(line, i + 1);
-      else this.texts.push({ row: i + 1, col: 0, text: line.plain, strong: true });
-    });
-    this.active = spec.focus ?? this.fields[0]?.id ?? '';
+    this.layout = this.layOut(USUAL.rows, USUAL.cols);
+    for (const { id } of this.layout.fields) this.inputs.set(id, new TextField(spec.values?.[id] ?? ''));
+    this.active = spec.focus ?? this.layout.fields[0]?.id ?? '';
   }
 
-  private parse(line: string, row: number): void {
-    let col = 0;
-    for (const part of line.split(/(«[^»]*»|\[\[.*?\]\]|===>)/)) {
-      const field = /^«(\w+?)(?::(\w+?))?_*»$/.exec(part);
-      if (field) {
-        const id = field[1]!;
-        const width = part.length;
-        this.fields.push({ id, row, col, width, fg: (field[2] as Color | undefined) ?? 'red' });
-        this.inputs.set(id, new TextField(this.spec.values?.[id] ?? ''));
-        col += width;
-        continue;
-      }
-      const marked = part.startsWith('[[');
-      const strong = marked || part === '===>';
-      const text = marked ? part.slice(2, -2) : part;
-      this.texts.push({ row, col, text, strong });
-      col += textColumns(text);
-    }
+  private layOut(rows: number, cols: number): FormLayout {
+    const own = this.spec.rows;
+    this.size = { rows, cols };
+    return layoutForm(typeof own === 'function' ? own(cols) : own, rows, cols);
   }
 
   get heading(): string {
@@ -178,52 +178,103 @@ export class FormScreen implements Screen {
     this.focus(id);
   }
 
-  render(rows: number, cols: number): ScreenFrame {
+  private get fields(): readonly FieldSpec[] {
+    return this.layout.fields;
+  }
+
+  /** All rows of the panel in the width of the last window. */
+  get height(): number {
+    return this.layout.height;
+  }
+
+  /** Rows that a low window cannot show. */
+  private get excess(): number {
+    return Math.max(0, this.layout.height - this.size.rows);
+  }
+
+  /** Without `sign`, the title does not tell that there are more rows. */
+  render(rows: number, cols: number, sign = true): ScreenFrame {
     const g = new Grid(rows, cols);
-    drawTitle(g, this.spec.title, this.message);
-    for (const t of this.texts) g.put(t.row, t.col, t.text, { fg: t.strong ? 'white' : 'blue' });
+    if (rows !== this.size.rows || cols !== this.size.cols) this.layout = this.layOut(rows, cols);
+    const { excess } = this;
+    this.hiddenRows = Math.min(this.hiddenRows, excess);
+    const own = this.fields.find((f) => f.id === this.active);
+    // Moves only as far as needed, so that a click does not move the rows that are in view.
+    // The label is above its field in a narrow window; the field itself matters more.
+    if (own && own.row >= 2) this.hiddenRows = Math.max(0, own.row - (rows - 1), Math.min(this.hiddenRows, own.top - 2));
+    drawTitle(g, this.spec.title, this.message, sign && excess ? ` ${cols < NARROW ? '' : 'MORE: '}${this.hiddenRows ? '-' : ' '}${this.hiddenRows < excess ? '+' : ' '} ` : '');
+    /** Row on the screen. The title and the command line stay; -1 is out of view. */
+    const place = (row: number): number => (row < 2 ? row : row - this.hiddenRows < 2 ? -1 : row - this.hiddenRows);
+    for (const t of this.layout.texts) g.put(place(t.row), t.col, t.text, { fg: t.fg });
     let cursor = { row: 1, col: 14 };
     const pad = this.spec.pad?.() ?? ' ';
     for (const f of this.fields) {
       const input = this.inputs.get(f.id);
       if (!input) continue;
-      const width = this.widthOf(f, cols);
-      const shift = input.offset(width, f.id === this.active);
-      g.put(f.row, f.col, sliceColumns(input.value, shift, width, pad), { fg: f.fg, input: true });
-      if (f.id === this.active) cursor = { row: f.row, col: f.col + input.column - shift };
+      const shift = input.offset(f.width, f.id === this.active);
+      const shown = this.spec.secret?.includes(f.id) ? '*'.repeat(textColumns(input.value)) : input.value;
+      g.put(place(f.row), f.col, sliceColumns(shown, shift, f.width, pad), { fg: f.fg, input: true });
+      if (f.id !== this.active) continue;
+      this.shift = shift;
+      cursor = { row: place(f.row), col: f.col + input.column - shift };
     }
-    if (this.showLong && this.message) g.put(2, 1, padColumns(this.message.long, cols - 1), { fg: 'white' });
+    this.cursorRow = cursor.row;
+    if (this.message) this.long.draw(g, this.message.long);
     return g.frame(cursor, this.spec.title, { insertMode: this.insertMode, alarm: this.message?.severity === 'error' });
   }
+  private cursorRow = 1;
 
-  /** The command field reaches the right edge on wide screens. */
-  private widthOf(f: FieldSpec, cols: number): number {
-    return f.row === 1 ? Math.max(f.width, cols - f.col - 2) : Math.min(f.width, Math.max(1, cols - f.col));
+  /**
+   * Scrolls a panel that is higher than the window. The cursor goes along, to the first
+   * field in view or else to the command line. False when all rows are in view.
+   */
+  private scroll(rows: number): boolean {
+    if (!this.excess) return false;
+    const last = this.size.rows - 1;
+    this.hiddenRows = Math.max(0, Math.min(this.excess, this.hiddenRows + rows));
+    const inView = (f: FieldSpec): boolean => f.row < 2 || (f.top - this.hiddenRows >= 2 && f.row - this.hiddenRows <= last);
+    const own = this.fields.find((f) => f.id === this.active);
+    if (own && !inView(own)) {
+      const next = this.fields.find((f) => f.row >= 2 && inView(f)) ?? this.fields.find(inView);
+      if (next) this.focus(next.id);
+    }
+    return true;
   }
 
   async handle(event: InputEvent): Promise<void> {
     const input = this.inputs.get(this.active);
     const width = this.fields.find((f) => f.id === this.active)?.width ?? 8;
+    if (event.type === 'text' || event.type === 'paste' || event.type === 'key') this.long.hideOver(this.cursorRow);
     switch (event.type) {
-      case 'text': case 'paste': input?.insert(event.type === 'paste' ? event.text.split(/\r?\n/)[0] ?? '' : event.text, this.insertMode, width); return;
+      case 'text': input?.insert(event.text, this.insertMode, width); return;
+      case 'paste': {
+        const line = event.text.split(/\r?\n|\r/).find((l) => l.trim()) ?? '';
+        // Nobody sees what is in a secret field, so a paste never mixes with it. An overlong one is still overlong here.
+        if (this.spec.secret?.includes(this.active)) this.set(this.active, line.trim().slice(0, 4000));
+        else input?.insert(line, this.insertMode, width);
+        return;
+      }
       case 'mouse': if (event.action === 'down') this.click(event.at.row, event.at.col); return;
+      case 'wheel': this.scroll(event.lines); return;
       case 'function': {
         const command = this.nav.keyCommand(event.number);
-        if (command === 'HELP' && this.message && !this.showLong) { this.showLong = true; return; }
+        if (command === 'HELP' && this.message && this.long.next()) return;
+        if (/^(UP|DOWN)\b/.test(command) && this.scroll(command.startsWith('UP') ? 3 - this.size.rows : this.size.rows - 3)) return;
         await this.nav.command(command);
         return;
       }
       case 'key':
         if (event.key === 'Enter') { await this.enter(); return; }
         if (event.key === 'Insert') { this.insertMode = !this.insertMode; return; }
-        if (event.key === 'PageUp' || event.key === 'PageDown' || event.key === 'Escape') return;
+        if (event.key === 'PageUp' || event.key === 'PageDown') { this.scroll(event.key === 'PageUp' ? 3 - this.size.rows : this.size.rows - 3); return; }
+        if (event.key === 'Escape') return;
         if (!input?.key(event.key)) this.moveField(event.key);
     }
   }
 
   private async enter(): Promise<void> {
     this.message = undefined;
-    this.showLong = false;
+    this.long.hide();
     const command = this.get('cmd');
     if (command && (await this.nav.command(command))) {
       // Coming back with SWAP or END must not show the old command again.
@@ -233,12 +284,15 @@ export class FormScreen implements Screen {
     await this.spec.submit(this, command);
   }
 
-  private click(row: number, col: number): void {
+  private click(shown: number, col: number): void {
+    const row = shown < 2 ? shown : shown + this.hiddenRows;
     const f = this.fields.filter((x) => x.row === row).sort((a, b) => distance(a, col) - distance(b, col))[0];
     const input = f && this.inputs.get(f.id);
     if (!f || !input) return;
+    // A long value is scrolled only in the field with the cursor.
+    const shift = f.id === this.active ? this.shift : 0;
     this.active = f.id;
-    input.cursor = Math.max(0, Math.min(input.value.length, columnMap(input.value).toIndex(Math.max(0, col - f.col))));
+    input.cursor = Math.max(0, Math.min(input.value.length, columnMap(input.value).toIndex(shift + Math.max(0, col - f.col))));
   }
 
   private moveField(key: string): void {
@@ -266,34 +320,57 @@ const distance = (f: FieldSpec, col: number): number => (col < f.col ? f.col - c
 
 export interface ListItem {
   readonly name: string;
-  readonly detail: string;
+  /** Color of the name. Not set: blue. */
+  readonly color?: Color;
+}
+/** What a list shows after the names. */
+export interface ListColumns<T extends ListItem> {
+  readonly heading: string;
+  /** Columns that it needs, and columns that the longest one can use. */
+  readonly width: number;
+  readonly best?: number;
+  readonly detail: (item: T, room: number) => string;
+  /** The colors, each from its column to the next part. Not set: blue. */
+  readonly colors?: (item: T) => readonly (readonly [column: number, fg: Color])[];
 }
 export interface ListSpec<T extends ListItem> {
   readonly title: string;
+  /** What is listed, such as a folder, in at most so many columns. */
+  readonly subject?: (width: number) => string;
   readonly topic: string;
-  /** Column headings under the command line. */
+  /** Column heading of the names. */
   readonly heading: string;
+  /** The details, the most complete ones first. The first ones are shown that leave enough room for the names. */
+  readonly columns: readonly ListColumns<T>[];
   readonly load: () => Promise<readonly T[]>;
   /** Runs a line command such as S, E, B, D or R. An undefined result leaves the list as it is. */
   readonly act: (action: string, item: T, list: ListScreen<T>) => Promise<Message | undefined>;
   /** Handles a command that the list does not know, such as "S NEWMEMBER". */
   readonly command?: (text: string, list: ListScreen<T>) => Promise<boolean>;
-  readonly nameWidth?: number;
-  /** Columns of the longest detail. With it, long names get all the room that the screen has. */
-  readonly detailWidth?: number;
+  /** For REFRESH, when `load` alone does not bring new entries. */
+  readonly refresh?: (list: ListScreen<T>) => Promise<void>;
+  /** Columns for the names in a usual window. */
+  readonly nameWidth: number;
+  /** Names get so many columns before details are left out. Not set: as many as they need. */
+  readonly leastName?: number;
+  /** Names are paths: a name that is too long loses its start, because its end matters more. */
+  readonly cutStart?: boolean;
 }
 
 /** Screen row of the first list entry. */
 const FIRST_ROW = 3;
 /** Columns for names where the details leave so much, however short the names are. */
 const USUAL_NAME = 33;
+/** Details make room for names up to this width in every window, and for longer ones in wide windows. */
+const LONG_NAME = 32;
 
 /** A selection list: members, files or search results. */
 export class ListScreen<T extends ListItem> implements Screen {
   readonly topic: string;
   message: Message | undefined;
   private items: readonly T[] = [];
-  /** Columns of the longest name. */
+  /** Columns of each name, and of the longest one. */
+  private widths: readonly number[] = [];
   private longest = 0;
   private readonly marks = new Map<string, string>();
   private readonly command = new TextField();
@@ -303,6 +380,11 @@ export class ListScreen<T extends ListItem> implements Screen {
   private page = 10;
   /** True while line commands wait for a panel that an earlier one opened. */
   private waiting = false;
+
+  private readonly long = new LongText();
+  /** The list has no room for all of the message, so HELP shows it. */
+  private cutMessage = false;
+  private cursorRow = 1;
 
   private constructor(private readonly spec: ListSpec<T>, private readonly nav: Navigator) {
     this.topic = spec.topic;
@@ -315,7 +397,7 @@ export class ListScreen<T extends ListItem> implements Screen {
   }
 
   get heading(): string {
-    return this.spec.title;
+    return this.spec.title + (this.spec.subject ? ` --- ${this.spec.subject(50)}` : '');
   }
 
   get count(): number {
@@ -324,30 +406,60 @@ export class ListScreen<T extends ListItem> implements Screen {
 
   async reload(): Promise<void> {
     this.items = await this.spec.load();
-    this.longest = this.items.reduce((most, item) => Math.max(most, textColumns(item.name)), 0);
+    this.widths = this.items.map((item) => textColumns(item.name));
+    this.longest = this.widths.reduce((most, width) => Math.max(most, width), 0);
     this.top = Math.min(this.top, Math.max(0, this.items.length - 1));
     this.row = Math.min(this.row, this.items.length - 1);
   }
 
+  /**
+   * Columns that the names need before details may use the rest: those of the longest name.
+   * Names that take half of the window, and more than most files have, do not count in full.
+   * Otherwise one of them would cost the details of all the others. The whole list counts and
+   * not only the rows in view, so the columns stay where they are while scrolling.
+   */
+  private needed(cols: number): number {
+    const { nameWidth, leastName } = this.spec;
+    if (leastName !== undefined) return Math.min(this.longest, leastName);
+    const most = Math.max(LONG_NAME, Math.floor(cols / 2));
+    const usual = this.widths.reduce((longest, width) => (width <= most ? Math.max(longest, width) : longest), 0);
+    return Math.max(usual, Math.min(this.longest, nameWidth));
+  }
+
+  /** The details that fit next to the names, and the columns for the names. */
+  private arrange(cols: number): { columns: ListColumns<T>; nameWidth: number } {
+    const { columns: all, nameWidth: least } = this.spec;
+    const enough = this.needed(cols);
+    const columns = all.find((c) => cols - 4 - c.width >= enough) ?? all.at(-1)!;
+    const best = columns.best ?? columns.width;
+    const nameWidth = Math.max(1, Math.min(least, cols - 4 - columns.width), Math.min(cols - 4 - best, Math.max(USUAL_NAME, this.longest)));
+    return { columns, nameWidth };
+  }
+
   render(rows: number, cols: number): ScreenFrame {
     const g = new Grid(rows, cols);
-    this.page = Math.max(1, rows - 3);
-    // Lists have their name on the left and the position on the right of the title line.
+    this.page = Math.max(1, rows - FIRST_ROW);
+    // A window that became lower still shows the row of the cursor.
+    if (this.row >= this.top + this.page) this.top = this.row - this.page + 1;
     const digits = (n: number): string => String(n).padStart(5, '0');
-    const tail = this.message ? messageText(keepStart(this.message.short, 36)) : `ROW ${digits(this.items.length ? this.top + 1 : 0)} OF ${digits(this.items.length)}`;
-    g.put(0, 1, sliceColumns(`${this.spec.title} `, 0, cols - textColumns(tail) - 3, '-') + ` ${tail} `, { fg: 'white' });
-    g.put(1, 1, 'COMMAND ===>', { fg: 'white' });
-    const width = cols - 32;
+    const [at, count] = [this.items.length ? this.top + 1 : 0, this.items.length];
+    drawTitleRow(g, {
+      kind: this.spec.title, dashes: '---', ...(this.spec.subject ? { name: this.spec.subject } : {}),
+      message: messageText(this.message?.short ?? ''), tails: [`ROW ${digits(at)} OF ${digits(count)}`, `ROW ${at} OF ${count}`, `${at}/${count}`],
+    });
+    const { col, width, scroll } = drawCommandLine(g);
     const shift = this.command.offset(width, this.row < 0);
-    g.field(1, 14, width, sliceColumns(this.command.value, shift, width), 'red');
-    g.put(1, cols - 17, 'SCROLL ===>', { fg: 'white' });
-    g.put(1, cols - 5, 'PAGE', { fg: 'red' });
-    const least = this.spec.nameWidth ?? 24;
-    const { detailWidth, heading } = this.spec;
-    const nameWidth = detailWidth === undefined ? least : Math.max(least, Math.min(cols - 4 - detailWidth, Math.max(USUAL_NAME, this.longest)));
-    const long = this.message && this.message.long !== this.message.short ? this.message.long : undefined;
-    // The headings after the name move with their columns.
-    g.put(2, long ? 1 : 3, long ?? heading.slice(0, least + 1).padEnd(nameWidth + 1) + heading.slice(least + 1), { fg: long ? 'white' : 'blue' });
+    g.field(1, col, width, sliceColumns(this.command.value, shift, width), 'red');
+    if (scroll !== undefined) g.put(1, scroll, 'PAGE', { fg: 'red' });
+    const { columns, nameWidth } = this.arrange(cols);
+    const detailCol = 4 + nameWidth;
+    // The heading of the details moves with their columns.
+    g.put(2, 3, keepStart(this.spec.heading, nameWidth), { fg: 'white' });
+    g.put(2, detailCol, columns.heading, { fg: 'white' });
+    const long = this.longMessage;
+    const cut = long !== undefined && textColumns(long) > cols - 1;
+    this.cutMessage = cut || textColumns(this.message?.short ?? '') > messageWidth(cols);
+    if (long) g.put(2, 1, padColumns(cut ? `${keepStart(long, cols - 4)}...` : long, cols - 1), { fg: 'white' });
     for (let i = 0; i < this.page; i++) {
       const item = this.items[this.top + i];
       const at = i + FIRST_ROW;
@@ -356,12 +468,20 @@ export class ListScreen<T extends ListItem> implements Screen {
         continue;
       }
       g.field(at, 1, 1, this.marks.get(item.name) ?? '', 'red');
-      const name = textColumns(item.name) > nameWidth ? `${sliceColumns(item.name, 0, nameWidth - 1)}+` : item.name;
-      g.put(at, 3, name, { fg: 'blue' });
-      g.put(at, 4 + nameWidth, item.detail, { fg: 'blue' });
+      const name = this.spec.cutStart ? keepEnd(item.name, nameWidth) : textColumns(item.name) > nameWidth ? `${sliceColumns(item.name, 0, nameWidth - 1)}+` : item.name;
+      g.put(at, 3, name, { fg: item.color ?? 'blue' });
+      g.put(at, detailCol, columns.detail(item, cols - detailCol), { fg: 'blue' });
+      for (const [from, fg] of columns.colors?.(item) ?? []) g.restyle(at, detailCol + from, cols - detailCol - from, (s) => ({ ...s, fg }));
     }
-    const cursor = this.row < 0 ? { row: 1, col: 14 + this.command.column - shift } : { row: FIRST_ROW + this.row - this.top, col: 1 };
-    return g.frame(cursor, this.spec.title, { alarm: this.message?.severity === 'error' });
+    if (this.message) this.long.draw(g, this.message.long);
+    const cursor = this.row < 0 ? { row: 1, col: col + this.command.column - shift } : { row: FIRST_ROW + this.row - this.top, col: 1 };
+    this.cursorRow = cursor.row;
+    return g.frame(cursor, this.heading, { alarm: this.message?.severity === 'error' });
+  }
+
+  /** The long form of the message, when it says more than the short one. */
+  private get longMessage(): string | undefined {
+    return this.message && this.message.long !== this.message.short ? this.message.long : undefined;
   }
 
   private scroll(amount: number): void {
@@ -377,6 +497,7 @@ export class ListScreen<T extends ListItem> implements Screen {
   }
 
   async handle(event: InputEvent): Promise<void> {
+    if (event.type === 'text' || event.type === 'paste' || event.type === 'key') this.long.hideOver(this.cursorRow);
     switch (event.type) {
       case 'text': case 'paste': this.typeText(event.text); return;
       case 'wheel': this.scroll(event.lines); return;
@@ -387,6 +508,7 @@ export class ListScreen<T extends ListItem> implements Screen {
         const command = this.nav.keyCommand(event.number);
         if (command.startsWith('UP')) this.scroll(-this.page);
         else if (command.startsWith('DOWN')) this.scroll(this.page);
+        else if (command === 'HELP' && this.cutMessage && this.message && this.long.next()) return;
         else await this.nav.command(command);
         return;
       }
@@ -419,6 +541,7 @@ export class ListScreen<T extends ListItem> implements Screen {
 
   private async enter(): Promise<void> {
     this.message = undefined;
+    this.long.hide();
     const text = this.command.value.trim();
     if (text) {
       this.command.value = '';
@@ -466,7 +589,7 @@ export class ListScreen<T extends ListItem> implements Screen {
       }
       case 'UP': this.scroll(/^M/i.test(arg) ? -Infinity : -(Number(arg) || this.page)); return true;
       case 'DOWN': this.scroll(/^M/i.test(arg) ? this.items.length : Number(arg) || this.page); return true;
-      case 'REFRESH': await this.reload(); return true;
+      case 'REFRESH': await this.spec.refresh?.(this); await this.reload(); return true;
     }
     return (await this.spec.command?.(text, this)) ?? false;
   }

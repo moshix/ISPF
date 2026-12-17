@@ -1,4 +1,5 @@
 /** Search strings for FIND, CHANGE, EXCLUDE and SEEK. */
+import type { FuzzyMatcher } from './fuzzy.ts';
 import { clusterStart } from './width.ts';
 
 export type StringType = 'plain' | 'C' | 'T' | 'X' | 'P' | 'R' | 'RC';
@@ -7,6 +8,8 @@ export interface SearchString {
   readonly text: string;
 }
 export type Direction = 'NEXT' | 'PREV' | 'FIRST' | 'LAST' | 'ALL';
+/** The operands CAPS and NOCAPS: exact letters, or any case. Without them the type of the string decides. */
+export type LetterCase = 'CAPS' | 'NOCAPS';
 export type Context = 'CHARS' | 'PREFIX' | 'SUFFIX' | 'WORD';
 export interface Hit {
   readonly start: number;
@@ -42,17 +45,31 @@ export function hexToText(hex: string): string {
   return decodeBytes(bytes);
 }
 
-export function compile(s: SearchString, context: Context): RegExp {
+let allUnits: string | undefined;
+/**
+ * A letter of a picture for any case. Pictures need the u flag, with which the i flag would find
+ * more than in other strings: the Kelvin sign for k. So the letters are asked from an expression without it.
+ */
+function anyCase(ch: string): string {
+  allUnits ??= Array.from({ length: 0x10000 }, (_, i) => String.fromCharCode(i)).join('');
+  const same = /\p{L}/u.test(ch) ? allUnits.match(new RegExp(escape(ch), 'gi')) ?? [] : [];
+  return same.length > 1 ? `[${same.join('')}]` : escape(ch);
+}
+
+export function compile(s: SearchString, context: Context, letterCase?: LetterCase): RegExp {
   if (!s.text) throw new CommandError('Invalid string', 'The search string is empty');
   let body: string;
-  let flags = 'g';
+  const ignoreCase = letterCase ? letterCase === 'NOCAPS' : ['plain', 'T', 'R'].includes(s.type);
+  let flags = ignoreCase ? 'gi' : 'g';
   switch (s.type) {
-    case 'plain': case 'T': body = escape(s.text); flags = 'gi'; break;
-    case 'C': body = escape(s.text); break;
+    case 'plain': case 'T': case 'C': body = escape(s.text); break;
     case 'X': body = escape(hexToText(s.text)); break;
-    case 'P': body = [...s.text].map((c) => PICTURE[c] ?? escape(c)).join(''); flags = 'gu'; break;
-    case 'R': body = s.text; flags = 'gi'; break;
-    case 'RC': body = s.text; break;
+    case 'P':
+      if (letterCase === 'NOCAPS' && /[<>]/.test(s.text)) throw new CommandError('Conflicting operands', 'In a picture, < and > ask for lower and upper case, and NOCAPS ignores it. Use @ for any letter');
+      body = [...s.text].map((c) => PICTURE[c] ?? (ignoreCase ? anyCase(c) : escape(c))).join('');
+      flags = 'gu';
+      break;
+    case 'R': case 'RC': body = s.text; break;
   }
   const before = '(?<![A-Za-z0-9])';
   const after = '(?![A-Za-z0-9])';
@@ -83,7 +100,8 @@ export interface Columns {
 const insidePair = (text: string, i: number): boolean => /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(Math.max(0, i - 1), i + 1));
 
 /** First match at or after `from` that satisfies the column limits. */
-export function nextHit(re: RegExp, text: string, from: number, cols: Columns): Hit | undefined {
+export function nextHit(re: RegExp | FuzzyMatcher, text: string, from: number, cols: Columns): Hit | undefined {
+  if (!(re instanceof RegExp)) return re.next(text, from, cols);
   // With the u flag a search from inside a pair goes back to its start, and would find the last hit again.
   const outside = (i: number): number => (insidePair(text, i) ? i + 1 : i);
   re.lastIndex = outside(Math.max(from, cols.start));
@@ -100,7 +118,8 @@ export function nextHit(re: RegExp, text: string, from: number, cols: Columns): 
 }
 
 /** Last match that starts before `before`. */
-export function previousHit(re: RegExp, text: string, before: number, cols: Columns): Hit | undefined {
+export function previousHit(re: RegExp | FuzzyMatcher, text: string, before: number, cols: Columns): Hit | undefined {
+  if (!(re instanceof RegExp)) return re.previous(text, before, cols);
   let last: Hit | undefined;
   for (let h = nextHit(re, text, cols.start, cols); h && h.start < before; h = nextHit(re, text, h.start + 1, cols)) last = h;
   return last;

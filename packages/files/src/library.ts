@@ -104,7 +104,7 @@ export async function listFolder(path: string): Promise<FileEntry[]> {
   return entries.filter((e) => e !== undefined).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+export const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 /** Columns of the longest date and time: 17/September/2026 08:05. */
 export const TIME_WIDTH = 23;
 
@@ -118,9 +118,24 @@ export function showTime(t: Date): string {
   return `${date.padEnd(TIME_WIDTH - 6)} ${two(t.getHours())}:${two(t.getMinutes())}`;
 }
 
-/** Turns an ISPF name pattern (* for any text, % for one character) into a matcher. */
+/** An ISPF name pattern (* for any text, % for one character) for a whole name, in any case. */
+export function patternRegExp(pattern: string): RegExp {
+  const parts = pattern.normalize('NFC').split(/\*+/).map((part) => part.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/[%?]/g, '[^]'));
+  const [first = '', ...middle] = parts;
+  const last = middle.pop();
+  if (last === undefined) return new RegExp(`^${first}$`, 'iu');
+  // Each part between two stars is taken at the first place where it occurs, which is always
+  // right. A lookahead never tries another place later, and its group then takes the text.
+  // With plain `.*` the expression would try all combinations, for seconds in a long name.
+  const found = middle.map((part, i) => `(?=([^]*?${part}))\\${i + 1}`).join('');
+  return new RegExp(`^${first}${found}[^]*${last}$`, 'iu');
+}
+
+/** The system can spell an accented letter as one character or as two; patterns see them all as one. */
+export const patternName = (name: string): string => name.normalize('NFC');
+
+/** Turns an ISPF name pattern into a matcher, which also takes names without their extension. */
 export function patternMatcher(pattern: string): (name: string) => boolean {
-  const body = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*').replace(/[%?]/g, '.');
-  const re = new RegExp(`^${body}$`, 'i');
-  return (name) => re.test(name) || re.test(parse(name).name);
+  const re = patternRegExp(pattern);
+  return (name) => re.test(patternName(name)) || re.test(patternName(parse(name).name));
 }

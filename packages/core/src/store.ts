@@ -23,6 +23,13 @@ export interface EditLine {
   readonly fresh?: boolean;
 }
 
+/** Is told about each change of the order or the kind of lines, right after it. */
+export interface StoreWatcher {
+  spliced(index: number, removed: readonly EditLine[], added: readonly EditLine[]): void;
+  replaced(): void;
+  kindChanged(before: EditLine, now: EditLine): void;
+}
+
 /**
  * The line buffer. Undo snapshots share the array until the next change
  * (copy-on-write), so a snapshot is free and a long macro copies only once.
@@ -36,6 +43,7 @@ export class LineStore {
   private dataIndex: Int32Array | undefined;
   /** Goes up on every change. */
   version = 0;
+  watcher: StoreWatcher | undefined;
 
   get lines(): readonly EditLine[] {
     return this.items;
@@ -43,6 +51,11 @@ export class LineStore {
 
   get length(): number {
     return this.items.length;
+  }
+
+  /** The highest line id in use. */
+  get lastId(): number {
+    return this.nextId - 1;
   }
 
   make(text: string, kind: LineKind = 'data', extra: Partial<EditLine> = {}): EditLine {
@@ -95,6 +108,7 @@ export class LineStore {
     this.own();
     this.items[index] = line;
     this.touch(old.kind !== line.kind);
+    if (old.kind !== line.kind) this.watcher?.kindChanged(old, line);
   }
 
   splice(index: number, remove: number, add: readonly EditLine[] = []): EditLine[] {
@@ -110,6 +124,7 @@ export class LineStore {
       this.items = this.items.slice(0, index).concat(add, this.items.slice(index + remove));
     }
     this.touch(true);
+    this.watcher?.spliced(index, removed, add);
     return removed;
   }
 
@@ -117,6 +132,7 @@ export class LineStore {
     this.items = lines;
     this.shared = false;
     this.touch(true);
+    this.watcher?.replaced();
   }
 
   private index(): Int32Array {

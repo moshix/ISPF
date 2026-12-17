@@ -13,6 +13,8 @@ export interface EditProfile {
   locked: boolean;
   imacro: string;
   hilite: HiliteLanguage;
+  /** Lines beside the text connect the start and end of each function or block. */
+  showBlocks: boolean;
   /** Typing inserts or replaces text. Not set: as in option 0.1. */
   insert?: boolean;
   /** 1-based columns; right 0 means no right bound. */
@@ -31,7 +33,7 @@ export interface EditProfile {
 export function defaultProfile(name: string): EditProfile {
   return {
     name, recovery: true, caps: false, hex: false, nulls: true, tabs: false, autosave: true,
-    autosavePrompt: true, locked: false, imacro: '', hilite: 'AUTO', left: 1, right: 0,
+    autosavePrompt: true, locked: false, imacro: '', hilite: 'AUTO', showBlocks: false, left: 1, right: 0,
     tabsLine: '', maskLine: '', lrecl: 0,
   };
 }
@@ -45,6 +47,6 @@ export function profileLines(p: EditProfile, insert: boolean): string[] {
     row(`CAPS ${on(p.caps)}`, `HEX ${on(p.hex)}`, `NULLS ${p.nulls ? 'ON STD' : 'OFF'}`, `TABS ${on(p.tabs)}`, 'SETUNDO STG'),
     row(`AUTOSAVE ${p.autosave ? 'ON' : p.autosavePrompt ? 'OFF PROMPT' : 'OFF NOPROMPT'}`, 'AUTONUM OFF', 'AUTOLIST OFF', 'STATS OFF'),
     row(`PROFILE ${p.locked ? 'LOCK' : 'UNLOCK'}`, `IMACRO ${p.imacro || 'NONE'}`, 'PACK OFF', 'NOTE ON'),
-    row(`HILITE ${p.hilite}`, `INSERT ${on(insert)}`),
+    row(`HILITE ${p.hilite}`, `INSERT ${on(insert)}`, `SHOWBLOCKS ${on(p.showBlocks)}`),
   ].map((l) => l.padEnd(72, '.'));
 }

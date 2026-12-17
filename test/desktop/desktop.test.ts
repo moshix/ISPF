@@ -147,8 +147,8 @@ describe('messages', () => {
     const g = new Grid(2, 10);
     g.put(0, 0, '日本 e\u0301', { fg: 'green' });
     const frame = g.frame({ row: 0, col: 0 }, 'T');
-    const withCells = (cells: unknown): unknown => ({ fixed: false, theme: THEMES[0], frame: { ...frame, lines: [[{ text: 'x', fg: 'green', cells }]] } });
-    expect(isFrameMessage({ fixed: false, theme: THEMES[0], frame })).toBe(true);
+    const withCells = (cells: unknown): unknown => ({ theme: THEMES[0], frame: { ...frame, lines: [[{ text: 'x', fg: 'green', cells }]] } });
+    expect([undefined, { rows: 24, cols: 80 }, true, { rows: 24 }].map((fixed) => isFrameMessage({ fixed, theme: THEMES[0], frame }))).toEqual([true, true, false, false]);
     expect([['x'], ['日', ''], undefined].map((c) => isFrameMessage(withCells(c)))).toEqual([true, true, true]);
     expect([['', 'x'], ['日', '', ''], [1], 'x'].map((c) => isFrameMessage(withCells(c)))).toEqual([false, false, false, false]);
     expect([1, 0, -1, 1.5, '5'].map(isPixels)).toEqual([true, false, false, false, false]);

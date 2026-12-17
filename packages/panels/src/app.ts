@@ -1,30 +1,47 @@
-import { access, constants, copyFile, mkdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
+import { access, constants, copyFile, mkdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { CommandError, THEMES, keepEnd, themeById, type EditSession, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
-import { decode, fileTarget, libraryPath, listFolder, memberTarget, pathTarget, patternMatcher, resolveTarget, sameFile, showTime, TIME_WIDTH, type DataSet, type FileEntry, type LibraryConfig, type Settings, type Target } from '@ispf/files';
+import { CommandError, MIN_COLS, MIN_ROWS, THEMES, keepEnd, keepStart, themeById, type EditSession, type Color, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
+import { fileTarget, libraryPath, listFolder, memberTarget, pathTarget, patternMatcher, resolveTarget, sameFile, searchFiles, showTime, TIME_WIDTH, type DataSet, type FileEntry, type LibraryConfig, type SearchHit, type SearchResult, type Settings, type Target } from '@ispf/files';
 import { MacroRunner, createEngine, programEnvironment } from '@ispf/macro';
-import type { AppOptions, AppPort, OpenOptions } from './contract.ts';
+import type { AppOptions, AppPort, FileToOpen, OpenOptions } from './contract.ts';
+import { DEFAULT_MODEL, OPENAI_URL } from './aiclient.ts';
+import { AiScreen } from './aiscreen.ts';
+import { AiSettingsScreen } from './aisettings.ts';
+import { AiStore, aiFolder, type AiConversation } from './aistore.ts';
 import { EditScreen, type EditServices } from './editscreen.ts';
-import { TOPICS, TOPIC_MENU } from './help.ts';
 import { VERSION } from './version.ts';
-import { FormScreen, ListScreen, note, type ListItem, type Navigator, type Screen } from './screen.ts';
+import type { FormRow } from './formlayout.ts';
+import { FormScreen, ListScreen, note, type ListColumns, type ListItem, type Navigator, type Screen } from './screen.ts';
 import { CommandScreen } from './commandscreen.ts';
+import { TutorialScreen } from './tutorialscreen.ts';
+import { SEARCH_ROWS, readSearch, rememberSearch, searchMessage, searchValues, type SearchRequest } from './searchpanel.ts';
 
 const DEFAULT_KEYS: readonly string[] = ['HELP', 'SPLIT', 'END', 'RETURN', 'RFIND', 'RCHANGE', 'UP', 'DOWN', 'SWAP', 'LEFT', 'RIGHT', 'RETRIEVE'];
 const MAX_OUTPUT = 5_000_000;
-const MAX_HITS = 5000;
+/** Time between two reports of a running search. */
+const PROGRESS_MS = 150;
 const MAX_QUEUE = 200_000;
 /** Commands keep their text, because case can matter in it, but their verb is in upper case. */
 const keyText = (text: string): string => text.trim().replace(/^\S+/, (verb) => verb.toUpperCase());
 
-interface FileItem extends ListItem {
+/** What lists tell about a file. Folders have no size and no time. */
+interface FileFacts {
+  readonly folder: boolean;
+  readonly size: number;
+  readonly modified: Date;
+}
+interface FileItem extends ListItem, FileFacts {
   readonly entry: FileEntry;
 }
 interface LogicalItem extends ListItem {
   readonly logical: Logical;
+  readonly mark: string;
+  readonly panel: string;
 }
-interface HitItem extends ListItem {
+interface HitItem extends ListItem, FileFacts {
+  /** The line that was found. */
+  readonly text: string;
   readonly path: string;
   readonly line: number;
 }
@@ -35,10 +52,10 @@ interface Logical {
   /** True when a file was opened from the command line: leaving it ends the screen. */
   direct: boolean;
 }
-/** Two logical screens that are visible together, with a line between them at `row`. */
+/** Two logical screens that are visible together, with a line between them at `row`, or always in the middle. */
 interface SplitView {
   readonly screens: readonly [Logical, Logical];
-  readonly row: number;
+  readonly row: number | 'middle';
 }
 /** Where a logical screen is drawn. */
 interface Region {
@@ -48,7 +65,7 @@ interface Region {
 }
 const MAX_SCREENS = 8;
 /** A part of a split screen with fewer rows is not usable. */
-const MIN_PART = 4;
+const MIN_PART = MIN_ROWS;
 
 export class App implements AppPort, Navigator {
   private active: Logical = { stack: [], direct: false };
@@ -60,8 +77,14 @@ export class App implements AppPort, Navigator {
   private cols = 80;
   private queue: InputEvent[] = [];
   private working = false;
+  /** Files that are being opened, whose initial macros can be running. */
+  private opening = 0;
   /** A question about unsaved changes was opened and not drawn yet. */
   private unseen = false;
+  /** Which panels the window showed, with their first rows, and since when. Keys can be typed ahead, for an older view than the newest. */
+  private views: { readonly at: number; readonly parts: ReadonlyMap<Screen, number> }[] = [];
+  /** A frame is made only to find the cursor. */
+  private finding = false;
   private exited = false;
   private prompt: ((answer: string) => void) | undefined;
   private output: string[] = [];
@@ -73,10 +96,16 @@ export class App implements AppPort, Navigator {
   private readonly settings: Settings;
   private readonly runner: MacroRunner;
   private readonly services: EditServices;
+  private readonly ai: AiStore;
+  /** When each event came, so that keys typed ahead cannot answer a question that was not shown yet. */
+  private readonly arrived = new WeakMap<InputEvent, number>();
+  /** Conversations about texts without a file, which last as long as their panel. */
+  private readonly unnamed = new WeakMap<EditScreen, AiConversation>();
 
   constructor(private readonly options: AppOptions) {
     const { state } = options;
     this.settings = state.settings;
+    this.ai = new AiStore(options.ai?.folder ?? aiFolder(state.folder), options.ai?.environmentKey);
     const profileVariables = new Map(Object.entries(state.loadVariables()));
     this.runner = new MacroRunner(
       () => createEngine(this.settings.rexxEngine, options.helper, this.settings.rexxPath),
@@ -98,6 +127,9 @@ export class App implements AppPort, Navigator {
         this.queue = [];
         this.unseen = true;
       },
+      openAi: (screen, question, check) => this.openAi(screen, question, check),
+      arrival: (event) => this.arrived.get(event) ?? 0,
+      wasShown: (screen, event) => this.wasShown(screen, event),
     };
   }
 
@@ -129,18 +161,48 @@ export class App implements AppPort, Navigator {
     if (this.working) return;
     // Busy, so that Escape can stop an initial macro and typed keys wait.
     this.working = true;
+    await this.openHere(name, options);
+    this.opened();
+  }
+
+  async openTwo(upper: FileToOpen, lower: FileToOpen): Promise<void> {
+    if (this.working) return;
+    this.working = true;
+    const first = this.active;
+    // Both screens exist before a file is opened: an initial macro that ends one leaves the other.
+    const second: Logical = { stack: [], direct: false };
+    this.logicals.push(second);
+    await this.openHere(upper.name, upper.options);
+    this.active = second;
+    await this.openHere(lower.name, lower.options);
+    if (this.logicals.includes(first) && this.logicals.includes(second)) {
+      this.view = { screens: [first, second], row: 'middle' };
+      this.active = first;
+      this.previous = second;
+    }
+    this.opened();
+  }
+
+  /** Opens a file in the active logical screen. */
+  private async openHere(name: string, options: OpenOptions = {}): Promise<void> {
     this.active.direct = !this.stack.length;
     try {
       const target = options.exact ? fileTarget(resolve(this.options.cwd, name)) : await resolveTarget(name, this.library, this.options.cwd);
       if ((await stat(target.path).catch(() => undefined))?.isDirectory()) await this.showFolder(target.path, options.browse ? 'B' : 'E');
       else await this.edit(target, options);
+      const top = this.stack.at(-1);
+      const count = top instanceof EditScreen ? top.session.dataLines().length : 0;
+      // Recovery data or another problem of the file is more important.
+      if (top instanceof EditScreen && options.line && options.line > Math.max(1, count)) top.message ??= note(`No line ${options.line}`, `The file has only ${count} line${count === 1 ? '' : 's'}`, 'warning');
     } catch (e) {
       // Never drop panels that are open: they may hold unsaved changes.
       if (!this.stack.length) { this.active.direct = false; this.stack = [this.primaryMenu()]; }
       this.fail(e);
-    } finally {
-      this.working = false;
     }
+  }
+
+  private opened(): void {
+    this.working = false;
     this.showOutput();
     if (!this.exited) this.options.onChange();
     void this.drain();
@@ -153,12 +215,52 @@ export class App implements AppPort, Navigator {
   }
 
   private get size(): { rows: number; cols: number } {
+    // A fixed size that is larger than the window would have rows that no key brings into view,
+    // and a proposal of the AI could count as seen there. So it only limits a larger window.
+    const { rows = Infinity, cols = Infinity } = this.fixedSize ?? {};
+    return { rows: Math.max(MIN_ROWS, Math.min(rows, this.rows)), cols: Math.max(MIN_COLS, Math.min(cols, this.cols)) };
+  }
+
+  get fixedSize(): { rows: number; cols: number } | undefined {
     const m = /^(\d+)X(\d+)$/i.exec(this.settings.screen);
-    return m ? { rows: Number(m[1]), cols: Number(m[2]) } : { rows: Math.max(16, this.rows), cols: Math.max(60, this.cols) };
+    return m ? { rows: Number(m[1]), cols: Number(m[2]) } : undefined;
+  }
+
+  get tooSmall(): boolean {
+    return this.rows < MIN_ROWS || this.cols < MIN_COLS;
+  }
+
+  get measuring(): boolean {
+    return this.finding || this.tooSmall;
   }
 
   render(): ScreenFrame {
     this.unseen = false;
+    const frame = this.frame();
+    this.noteView();
+    return frame;
+  }
+
+  private shownParts(): Map<Screen, number> {
+    return new Map(this.regions().flatMap((r): [Screen, number][] => { const top = r.logical.stack.at(-1); return top ? [[top, r.top]] : []; }));
+  }
+
+  private noteView(): void {
+    const parts = this.shownParts();
+    const last = this.views.at(-1)?.parts;
+    if (last?.size === parts.size && [...parts].every(([screen, top]) => last.get(screen) === top)) return;
+    this.views.push({ at: performance.now(), parts });
+    // Without a note of it, an input counts as made for another view, which is the safe side.
+    if (this.views.length > 10) this.views.shift();
+  }
+
+  private wasShown(screen: Screen, event: InputEvent): boolean {
+    const at = this.arrived.get(event) ?? 0;
+    const top = this.views.findLast((v) => v.at <= at)?.parts.get(screen);
+    return top !== undefined && top === this.shownParts().get(screen);
+  }
+
+  private frame(): ScreenFrame {
     const { cols } = this.size;
     const regions = this.regions();
     const frames = regions.map((r) => (r.logical.stack.at(-1) ?? this.primaryMenu()).render(r.rows, cols));
@@ -179,7 +281,7 @@ export class App implements AppPort, Navigator {
     const view = this.view;
     // A window that became too low for two parts shows only the active one.
     if (!view || rows < 2 * MIN_PART + 1) return [{ logical: this.active, top: 0, rows }];
-    const row = Math.max(MIN_PART, Math.min(rows - MIN_PART - 1, view.row));
+    const row = Math.max(MIN_PART, Math.min(rows - MIN_PART - 1, view.row === 'middle' ? Math.floor((rows - 1) / 2) : view.row));
     return [{ logical: view.screens[0], top: 0, rows: row }, { logical: view.screens[1], top: row + 1, rows: rows - row - 1 }];
   }
 
@@ -196,6 +298,15 @@ export class App implements AppPort, Navigator {
     this.active = logical;
   }
 
+  private cursorRow(): number {
+    this.finding = true;
+    try {
+      return this.frame().cursor.row;
+    } finally {
+      this.finding = false;
+    }
+  }
+
   /**
    * SPLIT divides the window at the cursor, and opens a second logical screen when there
    * is only one. With the cursor near the top or bottom each screen keeps the whole window.
@@ -205,7 +316,7 @@ export class App implements AppPort, Navigator {
     if (operand && operand !== 'NEW') throw new CommandError('Invalid operand', 'Use SPLIT or SPLIT NEW');
     const { rows } = this.size;
     // On the command panel the cursor can belong to a program, so the window is halved.
-    const row = this.stack.at(-1) instanceof CommandScreen && !this.view ? Math.floor(rows / 2) : this.render().cursor.row;
+    const row = this.stack.at(-1) instanceof CommandScreen && !this.view ? Math.floor(rows / 2) : this.cursorRow();
     const inside = row >= MIN_PART && row < rows - MIN_PART;
     const from = this.active;
     let other = this.view?.screens.find((l) => l !== from) ?? (this.previous && this.logicals.includes(this.previous) ? this.previous : this.logicals.find((l) => l !== from));
@@ -246,11 +357,12 @@ export class App implements AppPort, Navigator {
     // The first load runs before the list exists, so `load` looks it up here.
     const own: { list?: Screen } = {};
     const list = await ListScreen.open<LogicalItem>({
-      title: 'ISPF TASK LIST', topic: 'SPLIT', heading: 'SCREEN  PANEL                S goes to a screen, C stops its command', nameWidth: 7,
+      title: 'ISPF TASK LIST', topic: 'SPLIT', heading: 'SCREEN', nameWidth: 7,
+      columns: ['PANEL                S goes to a screen, C stops its command', 'PANEL'].map((heading) => ({ heading, width: heading.length, best: Infinity, detail: (item, room) => `${item.mark} ${keepStart(item.panel, room - 2)}` })),
       load: async () => this.logicals.map((logical, i) => {
         // This list itself is on top of the screen that it was called from.
         const shown = logical.stack.filter((s) => s !== own.list).at(-1);
-        return { name: String(i + 1), detail: `${logical === home ? '*' : ' '} ${shown?.heading ?? ''}`, logical };
+        return { name: String(i + 1), mark: logical === home ? '*' : ' ', panel: shown?.heading ?? '', logical };
       }),
       act: async (action, item) => {
         if (action === 'C') {
@@ -288,7 +400,7 @@ export class App implements AppPort, Navigator {
       return;
     }
     this.exited = true;
-    for (const s of this.allScreens) if (s instanceof CommandScreen) s.stop();
+    for (const s of this.allScreens) if (s instanceof CommandScreen || s instanceof AiScreen) s.stop();
     this.options.onExit();
   }
 
@@ -303,7 +415,7 @@ export class App implements AppPort, Navigator {
   }
 
   get commandRunning(): boolean {
-    return this.allScreens.some((s) => s instanceof CommandScreen && s.running);
+    return this.allScreens.some((s) => (s instanceof CommandScreen || s instanceof AiScreen) && s.running);
   }
 
   get busy(): boolean {
@@ -351,9 +463,13 @@ export class App implements AppPort, Navigator {
 
   /** Keys typed during a long command wait, but a stuck one must not fill the memory. */
   private enqueue(event: InputEvent): void {
+    this.arrived.set(event, performance.now());
     const last = this.queue.at(-1);
     if (event.type === 'text' && last?.type === 'text' && last.text.length < 4096) {
-      this.queue[this.queue.length - 1] = { type: 'text', text: last.text + event.text };
+      const both: InputEvent = { type: 'text', text: last.text + event.text };
+      // What was on the screen for the first part was there for all of it.
+      this.arrived.set(both, this.arrived.get(last) ?? 0);
+      this.queue[this.queue.length - 1] = both;
       return;
     }
     if (this.queue.length < MAX_QUEUE) { this.queue.push(event); return; }
@@ -489,12 +605,14 @@ export class App implements AppPort, Navigator {
       return true;
     }
     if (name.startsWith('=')) { await this.jump(name.slice(1) || rest[0]?.toUpperCase() || ''); return true; }
+    // The file will be shown on the active screen, so an initial macro must not change that.
+    if (this.opening && ['SPLIT', 'START', 'SWAP'].includes(name)) throw new CommandError('Not in an initial macro', `${name} works after the file is open`);
     switch (name) {
       case '': return true;
       case 'END': case 'CANCEL': case 'CAN': this.back(); return true;
       case 'RETURN': await this.jump('RETURN'); return true;
       case 'HELP': this.help(this.stack.at(-1)?.topic ?? 'MENU'); return true;
-      case 'TUTOR': this.push(this.tutorial()); return true;
+      case 'TUTOR': this.push(new TutorialScreen(this)); return true;
       case 'KEYS': this.push(this.keysPanel()); return true;
       case 'SPLIT': this.split(rest[0]?.toUpperCase() ?? '', false); return true;
       case 'START': this.split('', true); return true;
@@ -528,7 +646,7 @@ export class App implements AppPort, Navigator {
         top.flushRecovery();
         if (top.target.path && !top.session.readOnly) this.options.state.clearRecovery(top.target.path);
       }
-      if (top instanceof CommandScreen) top.stop();
+      if (top instanceof CommandScreen || top instanceof AiScreen) top.stop();
       this.stack.pop();
     }
     if (path === 'X' || (path === 'RETURN' && this.active.direct)) { this.exit(); return; }
@@ -568,7 +686,7 @@ export class App implements AppPort, Navigator {
       case '2': this.push(this.entryPanel(false)); break;
       case '3': this.push(this.utilitiesMenu()); if (more[0]) await this.utility(more[0]); break;
       case '6': this.push(this.commandPanel()); break;
-      case 'T': this.push(this.tutorial()); break;
+      case 'T': this.push(new TutorialScreen(this)); break;
       case 'X': this.exit(); break;
       default: throw new CommandError('Invalid option', `"${path}" is not an option of this menu`);
     }
@@ -588,14 +706,14 @@ export class App implements AppPort, Navigator {
       title: 'ISPF/PDF PRIMARY OPTION MENU', topic: 'MENU',
       rows: [
         ' [[OPTION  ===>]] «cmd_______________________________________________________________»',
-        `                                                              USERID   - ${user}`,
-        `    [[0]]   ISPF PARMS  - Specify terminal and user parameters    TIME     - ${time}`,
-        `    [[1]]   BROWSE      - Display source data or output listings  TERMINAL - ${this.options.terminal}`,
-        `    [[2]]   EDIT        - Create or change source data            PF KEYS  - ${this.settings.pfKeys}`,
-        `    [[3]]   UTILITIES   - Perform utility functions               VERSION  - ${VERSION}`,
-        '    [[6]]   COMMAND     - Enter system command, shell or REXX program',
-        '    [[T]]   TUTORIAL    - Display information about ISPF/PDF',
-        '    [[X]]   EXIT        - Terminate ISPF using log and list defaults',
+        { aside: `USERID   - ${user}` },
+        { option: '0', name: 'ISPF PARMS', text: 'Specify terminal and user parameters', aside: `TIME     - ${time}` },
+        { option: '1', name: 'BROWSE', text: 'Display source data or output listings', aside: `TERMINAL - ${this.options.terminal}` },
+        { option: '2', name: 'EDIT', text: 'Create or change source data', aside: `PF KEYS  - ${this.settings.pfKeys}` },
+        { option: '3', name: 'UTILITIES', text: 'Perform utility functions', aside: `VERSION  - ${VERSION}` },
+        { option: '6', name: 'COMMAND', text: 'Enter system command, shell or REXX program' },
+        { option: 'T', name: 'TUTORIAL', text: 'Display information about ISPF/PDF' },
+        { option: 'X', name: 'EXIT', text: 'Terminate ISPF using log and list defaults' },
         '',
         ' Enter [[END]] command to terminate ISPF.',
       ],
@@ -613,10 +731,11 @@ export class App implements AppPort, Navigator {
       rows: [
         ' [[OPTION  ===>]] «cmd_______________________________________________________________»',
         '',
-        '    [[1]]  TERMINAL    - Specify terminal characteristics',
-        `    [[3]]  PF KEYS     - Specify PF keys (${this.settings.pfKeys} PF keys)`,
-        '    [[4]]  DISPLAY     - Specify screen colors',
-        '    [[7]]  ENVIRON     - Specify library folder, macro folders and REXX',
+        { option: '1', name: 'TERMINAL', text: 'Specify terminal characteristics' },
+        { option: '3', name: 'PF KEYS', text: `Specify PF keys (${this.settings.pfKeys} PF keys)` },
+        { option: '4', name: 'DISPLAY', text: 'Specify screen colors' },
+        { option: '7', name: 'ENVIRON', text: 'Specify library folder, macro folders and REXX' },
+        { option: '8', name: 'AI', text: 'Specify AI settings' },
       ],
       submit: async (form, command) => {
         if (!command) return;
@@ -632,6 +751,7 @@ export class App implements AppPort, Navigator {
       case '3': this.push(this.keysPanel()); break;
       case '4': this.push(this.displayPanel()); break;
       case '7': this.push(this.environPanel()); break;
+      case '8': this.push(this.aiSettings()); break;
       default: throw new CommandError('Invalid option', `"${n}" is not an option of this menu`);
     }
   }
@@ -747,19 +867,46 @@ export class App implements AppPort, Navigator {
     });
   }
 
+  private aiSettings(): Screen {
+    return new AiSettingsScreen(this.ai, this.options.state, this, this.options.ai?.baseUrl ?? OPENAI_URL, () => { if (!this.exited) this.options.onChange(); });
+  }
+
+  private async openAi(screen: EditScreen, question: string, check: boolean): Promise<void> {
+    const { path, name } = screen.target;
+    const conversation = this.unnamed.get(screen) ?? this.ai.conversation(path);
+    if (!path) this.unnamed.set(screen, conversation);
+    const mark = screen.selection()?.mark;
+    const panel = new AiScreen({
+      name, fileName: path ? basename(path) : name, conversation,
+      scope: () => screen.scope(mark), picked: mark !== undefined,
+      changed: (selection) => screen.changedLines(selection), confirm: (selection) => screen.confirm(selection),
+      key: () => this.ai.key(), model: () => this.settings.aiModel || DEFAULT_MODEL, baseUrl: this.options.ai?.baseUrl ?? OPENAI_URL,
+      pad: () => this.settings.pad, onCopy: (text) => this.options.clipboard.write(text),
+      onChange: () => { if (!this.exited) this.options.onChange(); },
+      openSettings: () => this.push(this.aiSettings()),
+      editable: !screen.session.readOnly, plan: (edits, selection) => screen.planEdits(edits, selection), take: (changes) => screen.takeChanges(changes),
+      arrival: (event) => this.arrived.get(event) ?? 0,
+    }, this);
+    this.push(panel);
+    if (check) await panel.prepare(question);
+    else await panel.ask(question);
+  }
+
   private keysPanel(): Screen {
     const own = this.settings.keys;
     const value = (n: number): string => own[String(n)] ?? DEFAULT_KEYS[(n - 1) % 12] ?? '';
     const numbers = Array.from({ length: 12 }, (_, i) => i + 1);
+    const keyField = (n: number): string => ` F${String(n).padEnd(2)} ===> «k${n}${'_'.repeat(24 - String(n).length)}»`;
     return this.form({
       title: 'PF KEY DEFINITIONS', topic: 'SETTINGS', focus: 'k1',
       values: Object.fromEntries(Array.from({ length: 24 }, (_, i) => [`k${i + 1}`, value(i + 1)])),
-      rows: [
+      rows: (cols) => [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
         ' F13 to F24 are Shift+F1 to Shift+F12. A blank key returns to its default.',
         '',
-        ...numbers.map((n) => ` F${String(n).padEnd(2)} ===> «k${n}${'_'.repeat(24 - String(n).length)}»    F${n + 12} ===> «k${n + 12}${'_'.repeat(22)}»`),
+        // Two keys side by side need 74 columns. In a narrower window the keys are in one column, in their order.
+        ...(cols >= 74 ? numbers.map((n) => `${keyField(n)}   ${keyField(n + 12)}`) : [0, 12].flatMap((more) => numbers.map((n) => keyField(n + more)))),
         '',
         ' Press [[ENTER]] to save, or [[END]] to leave without saving.',
       ],
@@ -776,27 +923,7 @@ export class App implements AppPort, Navigator {
   }
 
   private help(topic: string): void {
-    this.push(EditScreen.text(`TUTORIAL - ${topic}`, TOPICS[topic] ?? TOPICS['MENU'] ?? [], this.services));
-  }
-
-  private tutorial(): Screen {
-    return this.form({
-      title: 'TUTORIAL', topic: 'MENU',
-      rows: [
-        ' [[OPTION  ===>]] «cmd_______________________________________________________________»',
-        '',
-        ...TOPIC_MENU.map(([n, , text]) => `    [[${n.padEnd(3)}]] ${text}`),
-        '',
-        ' Type a number and press Enter. [[END]] (F3) goes back.',
-      ],
-      submit: async (form, command) => {
-        if (!command) return;
-        const topic = TOPIC_MENU.find(([n]) => n === command)?.[1];
-        if (!topic) throw new CommandError('Invalid option', `"${command}" is not a topic number`);
-        form.set('cmd', '');
-        this.help(topic);
-      },
-    });
+    this.push(new TutorialScreen(this, topic));
   }
 
   // --------------------------------------------------------- edit and browse
@@ -814,7 +941,13 @@ export class App implements AppPort, Navigator {
 
   private async edit(target: Target, options: OpenOptions & { source?: string; profile?: string; macro?: string } = {}): Promise<void> {
     if (!options.browse) await this.inUse(target.path);
-    const screen = await EditScreen.open(target, this.services, { ...options, ...this.size });
+    this.opening++;
+    let screen: EditScreen;
+    try {
+      screen = await EditScreen.open(target, this.services, { ...options, ...this.size });
+    } finally {
+      this.opening--;
+    }
     // An initial macro may have ended the session already.
     if (screen.session.closed) {
       if (this.stack.length) this.stack.at(-1)!.message = note(`${basename(target.path)} processed`, 'The initial macro ended the edit session');
@@ -891,7 +1024,7 @@ export class App implements AppPort, Navigator {
     const match = patternMatcher(pattern);
     const name = sets[0]!.qualifiers.join('.');
     const list = await ListScreen.open<FileItem>({
-      title: `${browse ? 'BROWSE' : 'EDIT'} --- ${name}`, topic: 'LIST', ...FILE_COLUMNS,
+      title: browse ? 'BROWSE' : 'EDIT', subject: (width) => keepEnd(name, width), topic: 'LIST', heading: 'NAME', nameWidth: FILE_NAME, columns: FILES,
       load: async () => {
         const items = new Map<string, FileItem>();
         for (const ds of sets) {
@@ -915,9 +1048,9 @@ export class App implements AppPort, Navigator {
 
   private async showFolder(path: string, select: 'E' | 'B', options: ListOptions = {}): Promise<void> {
     this.push(await ListScreen.open<FileItem>({
-      title: `DSLIST --- ${keepEnd(path, 50)}`, topic: 'LIST', ...FILE_COLUMNS,
+      title: 'DSLIST', subject: (width) => keepEnd(path, width), topic: 'LIST', heading: 'NAME', nameWidth: FILE_NAME, columns: FILES_AND_FOLDERS,
       load: async () => [
-        ...(dirname(path) === path ? [] : [{ name: '..', detail: FOLDER_DETAIL, entry: { name: '..', path: dirname(path), folder: true, link: false, size: 0, modified: new Date(0) } }]),
+        ...(dirname(path) === path ? [] : [fileItem({ name: '..', path: dirname(path), folder: true, link: false, size: 0, modified: new Date(0) })]),
         ...(await listFolder(path)).map(fileItem),
       ],
       act: (action, item) => {
@@ -951,10 +1084,10 @@ export class App implements AppPort, Navigator {
       rows: [
         ' [[OPTION  ===>]] «cmd_______________________________________________________________»',
         '',
-        '    [[1]]   LIBRARY     - Rename or delete a file or member',
-        '    [[3]]   MOVE/COPY   - Move or copy a file or member',
-        '    [[4]]   DSLIST      - List a folder; edit, browse, rename, delete',
-        '    [[14]]  SEARCH-FOR  - Search files for text',
+        { option: '1', name: 'LIBRARY', text: 'Rename or delete a file or member' },
+        { option: '3', name: 'MOVE/COPY', text: 'Move or copy a file or member' },
+        { option: '4', name: 'DSLIST', text: 'List a folder; edit, browse, rename, delete' },
+        { option: '14', name: 'SEARCH-FOR', text: 'Search files for text' },
       ],
       submit: async (form, command) => {
         if (!command) return;
@@ -1034,15 +1167,15 @@ export class App implements AppPort, Navigator {
 
   /** Asks what to do with unsaved changes. Nothing is saved or lost without an answer. */
   private confirmLeave(screen: EditScreen, jump: string | undefined): Screen {
-    const [file = '', folder = ''] = showPath(screen.target.path);
+    const { path } = screen.target;
     return this.form({
       title: 'CONFIRM LEAVE', topic: 'LEAVE', focus: 'answer',
-      rows: [
+      rows: (cols) => [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         // A part of a split screen can have only four rows: the name and the question must be in them.
-        file,
-        ' Unsaved changes: S saves, D discards, F3 goes back ===> «answer»',
-        folder,
+        { plain: ` FILE:    ${keepEnd(basename(path), cols - 11)}` },
+        [' Unsaved changes: S saves, D discards, F3 goes back ===> «answer»', ' S=Save D=Discard F3=Back ===> «answer»'].find((row) => row.length < cols) ?? ' S, D or F3 ===> «answer»',
+        { plain: ` FOLDER:  ${dirname(path)}` },
         '',
         ' [[S]] - Save the changes and leave',
         ' [[D]] - Leave without saving; the changes are lost',
@@ -1130,7 +1263,7 @@ export class App implements AppPort, Navigator {
 
   private listUtility(): Screen {
     return this.form({
-      title: 'DATA SET LIST UTILITY', topic: 'UTILITIES', focus: 'path', values: { path: this.settings.fields['folder'] ?? this.options.cwd },
+      title: 'DATA SET LIST UTILITY', topic: 'UTILITIES', focus: 'path', values: { path: this.settings.fields['folder'] || this.options.cwd },
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
@@ -1147,36 +1280,82 @@ export class App implements AppPort, Navigator {
 
   private searchUtility(): Screen {
     return this.form({
-      title: 'SEARCH-FOR UTILITY', topic: 'UTILITIES', focus: 'text', values: { path: this.settings.fields['folder'] ?? this.options.cwd, pattern: '*' },
-      rows: [
-        ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
-        '',
-        ' SEARCH STRING ===> «text____________________________________________________»',
-        ' FOLDER        ===> «path____________________________________________________»',
-        ' FILE PATTERN  ===> «pattern_________»   (for example *.jcl)',
-        '',
-        ' Searches this folder and the folders in it, ignoring case.',
-      ],
+      title: 'SEARCH-FOR UTILITY', topic: 'SEARCH', focus: 'text', values: searchValues(this.settings.fields, this.options.cwd), rows: SEARCH_ROWS,
       submit: async (form) => {
-        const text = form.get('text');
-        if (!text) return form.fail('text', 'Enter a search string');
+        const request = readSearch(form);
+        if (!request) return;
         const root = pathTarget(form.get('path') || '.', this.options.cwd).path;
-        this.searching = new AbortController();
-        const hits = await searchFiles(root, text, patternMatcher(form.get('pattern') || '*'), this.searching.signal).finally(() => { this.searching = undefined; });
-        if (!hits.length) { form.message = note('String not found', `No file contains "${text}"`, 'warning'); return; }
-        const list = await ListScreen.open<HitItem>({
-          title: `SEARCH-FOR --- ${text.slice(0, 40)}`, topic: 'LIST', heading: 'FILE AND LINE                            TEXT', nameWidth: 40,
-          load: async () => hits,
-          act: async (action, item) => {
-            if (!['S', 'E', 'B', 'V'].includes(action)) return note('Invalid selection', 'Use S, E or B', 'error');
-            await this.edit(fileTarget(item.path), { line: item.line, browse: action === 'B' || action === 'V' });
-            return undefined;
-          },
-        }, this);
-        list.message = note(`${hits.length}${hits.length >= MAX_HITS ? ' or more' : ''} line(s) found`);
-        this.push(list);
+        if (!(await stat(root).catch(() => undefined))?.isDirectory()) return form.fail('path', 'Folder not found', `${root} is not a folder`);
+        const result = await this.runSearch(form, root, request);
+        rememberSearch(form, this.settings.fields);
+        const message = searchMessage(result, request);
+        if (!result.hits.length) form.message = message;
+        else {
+          const list = await this.hitList(root, request, result.hits);
+          list.message = message;
+          this.push(list);
+        }
+        this.persist();
       },
     });
+  }
+
+  /** Searches while `screen` shows the progress. */
+  private runSearch(screen: Screen, root: string, request: SearchRequest): Promise<SearchResult> {
+    this.searching = new AbortController();
+    let shown = Date.now();
+    return searchFiles({
+      ...request, root, signal: this.searching.signal,
+      onProgress: (files, hits) => {
+        if (Date.now() - shown < PROGRESS_MS) return;
+        shown = Date.now();
+        screen.message = note(`${files} files, ${hits} found. Esc stops`);
+        this.options.onChange();
+      },
+    }).finally(() => { this.searching = undefined; screen.message = undefined; });
+  }
+
+  /** The lines that a search found, or without a search string the files. */
+  private hitList(root: string, request: SearchRequest, found: readonly SearchHit[]): Promise<ListScreen<HitItem>> {
+    const { text } = request;
+    const toItem = (hit: SearchHit): HitItem => {
+      const path = join(root, hit.path);
+      const facts = { folder: false, size: hit.size ?? 0, modified: new Date(hit.modified ?? 0), text: hit.text };
+      if (text) return { ...facts, name: `${hit.path}:${hit.line}`, color: 'blue', path, line: hit.line };
+      return { ...facts, name: hit.path, color: 'green', path, line: 1 };
+    };
+    let items = found.map(toItem);
+    return ListScreen.open<HitItem>({
+      title: 'SEARCH-FOR', subject: (width) => (text ? keepStart(text, width) : keepEnd(root, width)), topic: 'SEARCH', cutStart: true,
+      ...(text ? { heading: 'FILE AND LINE', nameWidth: 40, leastName: 16, columns: HITS } : { heading: 'NAME', nameWidth: FILE_NAME, columns: FILES }),
+      // Coming back from a file shows the list as it was. Only REFRESH takes the time to search again.
+      load: async () => items,
+      refresh: async (list) => {
+        const result = await this.runSearch(list, root, request);
+        items = result.hits.map(toItem);
+        list.message = searchMessage(result, request);
+      },
+      act: async (action, item) => {
+        if (!['S', 'E', 'B', 'V'].includes(action)) return note('Invalid selection', 'Use S, E or B', 'error');
+        return this.openHit(item, action === 'B' || action === 'V');
+      },
+    }, this);
+  }
+
+  /** Opens a file of the result, which can have changed since the search. */
+  private async openHit(item: HitItem, browse: boolean): Promise<Message | undefined> {
+    // Without this, editing a file that is gone would look like a new, empty one.
+    const there = await stat(item.path).then(() => true, (e: unknown) => !(e instanceof Error && 'code' in e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')));
+    if (!there) return note('File not found', `${item.name} is gone. REFRESH searches again.`, 'error');
+    await this.edit(fileTarget(item.path), { line: item.line, browse });
+    const top = this.stack.at(-1);
+    if (!(top instanceof EditScreen) || top.target.path !== item.path) return undefined;
+    const count = top.session.dataLines().length;
+    if (item.line > Math.max(1, count)) {
+      // What the editor says about recovery data or the encoding still matters, so it stays in full.
+      top.message = note(`Line ${item.line} is gone`, top.message?.long ?? `The file has only ${count} line${count === 1 ? '' : 's'} now`, 'warning');
+    }
+    return undefined;
   }
 
   // ---------------------------------------------------- commands and macros
@@ -1185,14 +1364,14 @@ export class App implements AppPort, Navigator {
   private commandPanel(): Screen {
     const form = this.form({
       title: 'COMMAND ENTRY PANEL', topic: 'COMMAND', focus: 'line',
-      rows: [
+      rows: (cols) => [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
-        ' ENTER SYSTEM COMMAND, A SHELL SUCH AS BASH, OR %NAME FOR A REXX PROGRAM:',
+        cols > 73 ? ' ENTER SYSTEM COMMAND, A SHELL SUCH AS BASH, OR %NAME FOR A REXX PROGRAM:' : ' COMMAND, SHELL OR %REXX PROGRAM:',
         '',
         ' ===> «line__________________________________________________________________»',
         '',
-        ` Commands run in ${this.options.cwd}`,
+        { plain: ` Commands run in ${this.options.cwd}`, fg: 'blue' },
       ],
       submit: async () => {
         const line = form.get('line');
@@ -1256,7 +1435,7 @@ export class App implements AppPort, Navigator {
       this.prompt = resolve;
       const form: Screen = this.form({
         title: 'REXX INPUT', topic: 'MACROS', focus: 'line',
-        rows: ['', ' ===> «line__________________________________________________________________»', '', ...recent.map((t) => ` ${t.replace(/[«»[\]]/g, ' ')}`)],
+        rows: ['', ' ===> «line__________________________________________________________________»', '', ...recent.map((t): FormRow => ({ plain: ` ${t}`, fg: 'blue' }))],
         submit: async (f) => {
           const answer = f.raw('line');
           this.prompt = undefined;
@@ -1271,45 +1450,57 @@ export class App implements AppPort, Navigator {
   }
 }
 
-/** The columns after the name: the time of the change, the size and, for folders, the type. */
-const fileColumns = (changed: string, size: string, type: string): string => `${changed.padEnd(TIME_WIDTH)}  ${size.padStart(10)}  ${type}`;
-const FOLDER_DETAIL = fileColumns('', '', 'FOLDER');
-const FILE_COLUMNS = { heading: `${'NAME'.padEnd(25)}${fileColumns('CHANGED', 'SIZE', 'TYPE')}`, nameWidth: 24, detailWidth: FOLDER_DETAIL.length } as const;
+/** Columns for names in a usual window. */
+const FILE_NAME = 24;
+const SIZE_WIDTH = 10;
+
+/** The date without the time, 28/September/2026, and in its short form 28/Sep/2026. A month always has letters. */
+const longDate = (t: Date): string => showTime(t).slice(0, TIME_WIDTH - 6).trimEnd();
+const shortDate = (t: Date): string => longDate(t).replace(/[^/]+(?=\/\d+$)/, (month) => month.slice(0, 3));
+
+/**
+ * What lists of files show after the name, from everything to nothing. The narrower the
+ * window, the less: the time goes first, then the month gets shorter, and then the size
+ * goes. FOLDER always stays: without a column of its own it is where files have their size
+ * or their date. A list without folders does not need that.
+ */
+function fileColumns(folders: boolean): ListColumns<ListItem & FileFacts>[] {
+  const dates = [[TIME_WIDTH, showTime], [TIME_WIDTH - 6, longDate], [11, shortDate]] as const;
+  const colors = (date: number) => (item: ListItem & FileFacts): readonly (readonly [number, Color])[] => (item.folder ? [[0, 'turquoise']] : [[0, 'blue'], [date, 'yellow']]);
+  const all = dates.map(([date, show]): ListColumns<ListItem & FileFacts> => ({
+    heading: `${'CHANGED'.padEnd(date)}  ${'SIZE'.padStart(SIZE_WIDTH)}  TYPE`, width: date + SIZE_WIDTH + 10, colors: colors(date),
+    detail: (item) => (item.folder ? `${' '.repeat(date + SIZE_WIDTH + 4)}FOLDER` : `${show(item.modified).padEnd(date)}  ${String(item.size).padStart(SIZE_WIDTH)}`),
+  }));
+  const [date, show] = dates[2];
+  return [
+    ...all,
+    {
+      heading: `${'CHANGED'.padEnd(date)}  ${'SIZE'.padStart(SIZE_WIDTH)}`, width: date + SIZE_WIDTH + 2, colors: colors(date),
+      detail: (item) => (item.folder ? 'FOLDER'.padStart(date + SIZE_WIDTH + 2) : `${show(item.modified).padEnd(date)}  ${String(item.size).padStart(SIZE_WIDTH)}`),
+    },
+    { heading: 'CHANGED', width: date, colors: colors(date), detail: (item) => (item.folder ? 'FOLDER' : show(item.modified)) },
+    folders
+      ? { heading: 'TYPE', width: 6, colors: colors(date), detail: (item) => (item.folder ? 'FOLDER' : '') }
+      : { heading: '', width: 0, detail: () => '' },
+  ];
+}
+const FILES_AND_FOLDERS = fileColumns(true);
+const FILES = fileColumns(false);
+/** Found lines have their text next to the name, as long as both have some room. */
+const HITS: readonly ListColumns<HitItem>[] = [
+  { heading: 'TEXT', width: 16, best: 60, detail: (item) => item.text, colors: () => [[0, 'green']] },
+  { heading: '', width: 0, detail: () => '' },
+];
 
 type ListOptions = { readonly profile?: string; readonly macro?: string };
 
-/** Panel rows for a file: its name on one line, and its folder, shortened at the start, on another. */
+/** Panel rows for a file: its name and its folder, each in as many rows as it needs. */
 function showPath(path: string): { plain: string }[] {
-  const folder = dirname(path);
-  return [{ plain: ` FILE:    ${basename(path)}` }, { plain: ` FOLDER:  ${keepEnd(folder, 66)}` }];
+  return [{ plain: ` FILE:    ${basename(path)}` }, { plain: ` FOLDER:  ${dirname(path)}` }];
 }
 
+/** The same colors in every list of files: names as the data in the editor, and folders in one color from the name to the word FOLDER. */
 function fileItem(entry: FileEntry): FileItem {
-  return { name: entry.name, detail: entry.folder ? FOLDER_DETAIL : fileColumns(showTime(entry.modified), String(entry.size), ''), entry };
+  const { name, folder, size, modified } = entry;
+  return { name, folder, size, modified, color: folder ? 'turquoise' : 'green', entry };
 }
-
-async function searchFiles(root: string, text: string, match: (name: string) => boolean, signal: AbortSignal): Promise<HitItem[]> {
-  const want = text.toLowerCase();
-  const hits: HitItem[] = [];
-  const folders = [root];
-  await listFolder(root);
-  for (let folder = folders.pop(); folder && hits.length < MAX_HITS; folder = folders.pop()) {
-    for (const e of await listFolder(folder).catch((): FileEntry[] => [])) {
-      if (signal.aborted) throw new CommandError('Search stopped', 'The search was interrupted');
-      if (e.folder) {
-        if (!e.name.startsWith('.') && e.name !== 'node_modules' && !e.link) folders.push(e.path);
-        continue;
-      }
-      if (!match(e.name) || e.size > 20_000_000) continue;
-      const bytes = await readFile(e.path).catch(() => undefined);
-      // A zero byte near the start means a binary file.
-      if (!bytes || bytes.subarray(0, 4096).includes(0)) continue;
-      const short = e.path.slice(root.length + 1) || e.name;
-      decode(bytes).lines.forEach((l, i) => {
-        if (hits.length < MAX_HITS && l.text.toLowerCase().includes(want)) hits.push({ name: `${short}:${i + 1}`, detail: l.text.trim(), path: e.path, line: i + 1 });
-      });
-    }
-  }
-  return hits;
-}
-

@@ -34,11 +34,15 @@ async function editInTerminal(request: EditRequest, cwd: string): Promise<number
   }
   if (process.env['TERM'] === 'dumb') throw new Error('This terminal (TERM=dumb) cannot show full screens');
   const state = new StateStore();
-  const { file, browse, line, col } = request;
+  const { file, browse, line, col, second } = request;
   const helper = helperPath(state.folder);
   await runTerminal(
     (host) => new App({ ...host, state, cwd, helper }),
-    (app) => (file === undefined ? app.start() : app.openFile(file, { browse, line, col })),
+    (app) => {
+      if (file === undefined) return app.start();
+      if (!second) return app.openFile(file, { browse, line, col });
+      return app.openTwo({ name: file, options: { browse, line, col } }, { name: second.file, options: { browse, line: second.line, col: second.col } });
+    },
   );
   return 0;
 }

@@ -1,5 +1,6 @@
 #!/bin/bash
-# Creates a GitHub release of the current version from the packages in bin/.
+# Creates a GitHub release of the current version from the packages in bin/ and the
+# terminal programs in dist/.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -7,11 +8,12 @@ usage() {
   cat <<'TEXT'
 Usage: ./release.sh [--draft] [--build] [--dry-run] [--yes]
 
-Creates the release v<version> on github.com, with the version of package.json
-and the packages of that version in bin/.
+Creates the release v<version> on github.com, with the version of package.json,
+the packages of that version in bin/, and the terminal version for macOS and
+Linux amd64 from dist/.
 
   --draft     create a draft, which only you can see until you publish it
-  --build     run ./build.sh all first
+  --build     run ./build.sh all and ./build_cmd.sh first
   --dry-run   check everything and show what would happen, but change nothing
   --yes       do not ask before publishing
 
@@ -34,7 +36,7 @@ for arg in "$@"; do
   esac
 done
 
-for tool in git gh node; do command -v "$tool" >/dev/null || fail "$tool is missing"; done
+for tool in git gh node file tar; do command -v "$tool" >/dev/null || fail "$tool is missing"; done
 version=$(node -p 'require("./package.json").version')
 tag="v$version"
 
@@ -56,7 +58,22 @@ fi
 tagged=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -1 | cut -f1)
 [ -z "$tagged" ] || [ "$tagged" = "$commit" ] || fail "tag $tag is on another commit"
 
-if [ -n "$build" ] && [ -z "$dry" ]; then ./build.sh all; fi
+if [ -n "$build" ] && [ -z "$dry" ]; then
+  ./build.sh all
+  ./build_cmd.sh
+fi
+
+# Stops unless the files of $1 were built from the code of this commit. $2 is the record that the
+# build script wrote. Documentation may differ, because it is not in the files.
+check_source() {
+  local built stale
+  built=$(cat "$2" 2>/dev/null) || built=''
+  if [ -z "$built" ] || ! git diff --quiet "$built" "$commit" -- . ':!README.md' ':!docs' 2>/dev/null; then
+    stale="$1 not built from commit ${commit:0:7}; use --build"
+    # With --dry-run --build they would be built again, so this is not a problem.
+    if [ -n "$dry" ] && [ -n "$build" ]; then echo "Note: ${stale%;*}; --build will replace them"; else fail "$stale"; fi
+  fi
+}
 
 files=()
 # WINDOWS: for system in mac linux win; do
@@ -69,20 +86,36 @@ for system in mac linux; do
     found=1
   done
   [ -n "$found" ] || fail "bin/ has no $system packages of version $version; run ./build.sh or use --build"
-  # build.sh records the code it used. Documentation may differ, because it is not in the packages.
-  built=$(cat "bin/.source-$system" 2>/dev/null) || built=''
-  if [ -z "$built" ] || ! git diff --quiet "$built" "$commit" -- . ':!README.md' ':!docs' 2>/dev/null; then
-    stale="the $system packages in bin/ were not built from commit ${commit:0:7}; use --build"
-    # With --dry-run --build they would be built again, so this is not a problem.
-    if [ -n "$dry" ] && [ -n "$build" ]; then echo "Note: ${stale%;*}; --build will replace them"; else fail "$stale"; fi
-  fi
+  check_source "the $system packages in bin/ were" "bin/.source-$system"
 done
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+# The terminal version, one program for each system. An archive keeps it executable after a
+# download, and is much smaller.
+# The user name of whoever makes the release does not belong in it. GNU tar has other options.
+if tar --version | grep -q GNU; then owner=(--owner=root:0 --group=root:0)
+else owner=(--uid 0 --gid 0 --uname root --gname root); fi
+for system in mac linux; do
+  if [ "$system" = mac ]; then program=dist/ispf kind='Mach-O'; else program=dist/linux-amd64/ispf kind='ELF'; fi
+  [ -f "$program" ] || fail "$program is missing; run ./build_cmd.sh or use --build"
+  # dist/ispf is for the computer that built it, so on Linux it is not the macOS version.
+  case "$(file -b "$program")" in
+    *"$kind"*arm64*) arch=arm64 ;;
+    *"$kind"*x86[-_]64*) arch=amd64 ;;
+    *) fail "$program is not a program for $system; the macOS version can only be built on a Mac" ;;
+  esac
+  archive="$work/ispf-$version-$system-$arch.tar.gz"
+  # Without this setting, tar on macOS adds its own extra files for attributes.
+  COPYFILE_DISABLE=1 tar "${owner[@]}" -czf "$archive" -C "$(dirname "$program")" ispf
+  files+=("$archive")
+done
+check_source "the terminal programs in dist/ were" dist/.source
+
 sums="$work/SHA256SUMS.txt"
-if command -v sha256sum >/dev/null; then (cd bin && sha256sum "${files[@]#bin/}") > "$sums"
-else (cd bin && shasum -a 256 "${files[@]#bin/}") > "$sums"; fi
+if command -v sha256sum >/dev/null; then sum=(sha256sum); else sum=(shasum -a 256); fi
+for file in "${files[@]}"; do (cd "$(dirname "$file")" && "${sum[@]}" "$(basename "$file")"); done > "$sums"
 
 echo "Release $tag of $repo, commit ${commit:0:7}${draft:+ (draft)}"
 cut -c1-12,65- "$sums"

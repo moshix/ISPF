@@ -465,7 +465,7 @@ export class ShellScreen implements Screen {
       }
     }
     if (this.message) {
-      const text = ` ${keepStart(this.message.short, 36)} `;
+      const text = ` ${keepStart(this.message.short, Math.min(36, cols - 2))} `;
       g.put(0, cols - textColumns(text), text, { fg: 'white', reverse: true });
     }
     const cursor = { row: buffer.baseY + buffer.cursorY - buffer.viewportY, col: buffer.cursorX };

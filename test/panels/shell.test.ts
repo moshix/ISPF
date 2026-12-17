@@ -34,7 +34,7 @@ class Shell {
     const nav: Navigator = {
       keyCommand: (n) => `KEY${n}`,
       command: async (text) => { this.commands.push(text); return true; },
-      back: () => void this.backs++, push: () => undefined, isTop: () => true,
+      back: () => void this.backs++, push: () => undefined, measuring: false, tooSmall: false, isTop: () => true,
     };
     this.screen = ShellScreen.start({
       command, cwd: folder, helper, env: { ...process.env, SHELL: '/bin/sh', HOME: folder, HISTFILE: '', ...env },
@@ -130,7 +130,7 @@ describe.skipIf(!usable)('shell panel', () => {
     expect((await new Shell('nonexistent-command').exit()).status).toBe('*** Return code 127');
     expect((await new Shell('true', undefined, { SHELL: '/nonexistent/sh' }).exit()).status).toContain('could not run: /nonexistent/sh: No such file');
     let status = '';
-    const nav: Navigator = { keyCommand: () => '', command: async () => true, back: () => undefined, push: () => undefined, isTop: () => true };
+    const nav: Navigator = { keyCommand: () => '', command: async () => true, back: () => undefined, push: () => undefined, measuring: false, tooSmall: false, isTop: () => true };
     ShellScreen.start({ command: 'true', cwd: folder, helper: '/nonexistent/x', env: {}, onChange: () => undefined, onExit: (r) => { status = r.status; } }, nav);
     expect(status).toBe('');
     await sleep(50);
@@ -167,8 +167,11 @@ describe.skipIf(!usable)('shell panel', () => {
     await s.send(key('Enter'));
     await s.see(/^content of the file/m);
     await s.send(control('r'), '6*7');
-    await s.see(/reverse-i-search/);
-    await s.send(control('c'), control('l'));
+    // Bash can lose a Ctrl+C that comes while it still searches, so each step is awaited.
+    await s.see(/reverse-i-search\)`6\*7'/);
+    await s.send(control('c'));
+    await s.see(/\n\$$/);
+    await s.send(control('l'));
     await s.enter('sleep 30');
     await sleep(200);
     await s.send(control('z'));

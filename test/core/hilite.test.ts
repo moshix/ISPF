@@ -80,6 +80,15 @@ describe('HILITE', () => {
       ['":white', 'one \\" :white', '$y:pink'], ['two:white', '":white', ';:yellow', 'echo:red', "':white", 'a:white'],
       ["b':white", '<:yellow', '<:yellow', '&:yellow', '&:yellow', 'exit:red'], ['exec:red', '<<<:yellow', '$a:pink'],
     ]);
+    // A string in a variable in a string does not change what follows.
+    expect(colors('SH', 'a=${b-"${c}x"}', 'fi')).toEqual([['${b-"${c}x"}:pink'], ['fi:red']]);
+  });
+  it('does not take the numbers of the lines for part of the program', () => {
+    const number = (t: string): string => `${t.padEnd(72)}00010000`;
+    expect(colors('REXX', number('do /* a'), '00020000b */ end')).toEqual([['do:red', `/* a${' '.repeat(65)}:turquoise`], ['00020000b */:turquoise', 'end:red']]);
+    expect(colors('COBOL', number('000100     IF A'), 'AB1234* IF')).toEqual([['IF:red'], ['AB1234* IF:turquoise']]);
+    // A number of another length or place is part of the program.
+    expect(colors('REXX', `${'x ='.padEnd(72)}0001000`, `${'/*'.padEnd(73)}00010000`)[1]).toHaveLength(1);
   });
   it('here-documents in shell scripts', () => {
     expect(colors('SH', "cat <<-'END' | sort", 'if # no', ' END', '\tEND', 'if a; then')).toEqual([

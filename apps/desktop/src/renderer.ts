@@ -33,8 +33,8 @@ const mac = window.ispf.platform === 'darwin';
 const MARGIN = 4;
 const LINE_HEIGHT = 1.25;
 /** The smallest grid of the editor. */
-const MIN_ROWS = 16;
-const MIN_COLS = 60;
+const MIN_ROWS = 4;
+const MIN_COLS = 20;
 const MIN_FONT = 4;
 const PROBE_LENGTH = 100;
 probe.textContent = 'M'.repeat(PROBE_LENGTH);
@@ -64,7 +64,7 @@ function measure(font: number): Metrics {
 
 /**
  * Normally the grid follows the window: the rows and columns that fit completely.
- * In a very small window the text shrinks until the smallest grid fits. A frame of fixed size keeps its grid; it is centered, or scrolls when it is too large.
+ * In a very small window the text shrinks until the smallest grid fits. A frame of fixed size is centered; the editor makes it smaller when the window has less room.
  */
 function layout(): void {
   const width = window.innerWidth - 2 * MARGIN;
@@ -96,11 +96,12 @@ function layout(): void {
   paint(shown);
 }
 
-/** With a fixed screen size the window takes the size of the grid. */
+/** With a fixed screen size the window takes that size, also while the frame is still smaller. */
 function fitWindow(): void {
   if (!shown?.fixed) return;
-  const { rows, cols } = shown.frame;
-  window.ispf.fitWindow(Math.ceil(cols * metrics.cellWidth) + 2 * MARGIN, Math.ceil(rows * metrics.cellHeight) + 2 * MARGIN);
+  const { rows, cols } = shown.fixed;
+  // One pixel more, so that rounding never costs a row or a column.
+  window.ispf.fitWindow(Math.ceil(cols * metrics.cellWidth) + 2 * MARGIN + 1, Math.ceil(rows * metrics.cellHeight) + 2 * MARGIN + 1);
 }
 
 function zoom(how: Zoom): void {
@@ -263,10 +264,12 @@ function show(message: FrameMessage): void {
   shown = message;
   const { frame, fixed, theme } = message;
   view.classList.toggle('scrolls', frame.rows > room.rows || frame.cols > room.cols);
-  const sameGrid = before?.fixed === fixed && before.frame.rows === frame.rows && before.frame.cols === frame.cols;
+  const sameSize = before?.fixed?.rows === fixed?.rows && before?.fixed?.cols === fixed?.cols;
+  const sameGrid = before !== undefined && sameSize && before.frame.rows === frame.rows && before.frame.cols === frame.cols;
   if (sameGrid && JSON.stringify(before.theme) === JSON.stringify(theme)) paint(message);
   else layout();
-  if (!sameGrid) fitWindow();
+  // Only a new setting changes the window. Otherwise it would jump back whenever the user makes it smaller.
+  if (!sameSize) fitWindow();
   announce(before, message);
 }
 

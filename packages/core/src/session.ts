@@ -1,12 +1,16 @@
+import { BlockFinder, blockLines, hasBlocks } from './blocks.ts';
 import { Grid, messageText, type Color, type InputEvent, type ScreenFrame, type Style } from './frame.ts';
 import { detectLanguage, highlighter } from './hilite.ts';
+import { LongText, MIN_COLS, MIN_ROWS, drawCommandLine, drawTitleRow, fitting, type CommandLine } from './layout.ts';
 import { processLineCommands, type Marks } from './linecmd.ts';
+import { PickedLines, type PickState } from './picked.ts';
 import { clearsLineCommands, executePrimary, isMacroName, splitCommands } from './primary.ts';
 import { defaultProfile, type EditProfile, type HiliteLanguage } from './profile.ts';
-import { CommandError, nextHit, type Columns, type Context, type Direction, type SearchString } from './search.ts';
+import type { FuzzyMatcher } from './fuzzy.ts';
+import { CommandError, nextHit, type Columns, type Context, type Direction, type LetterCase, type SearchString } from './search.ts';
 import { LineStore, type EditLine, type Label } from './store.ts';
-import { columnShift, dataShift, flow, paragraphLength, type Bounds } from './text.ts';
-import { clusterEnd, clusterStart, columnMap, eachCluster, isPlain, keepEnd, keepStart, padColumns, sliceColumns, textColumns, typeInto } from './width.ts';
+import { columnShift, dataShift, flow, paragraphLength, splitAtBounds, type Bounds } from './text.ts';
+import { clusterEnd, clusterStart, columnMap, eachCluster, isPlain, keepEnd, sliceColumns, textColumns, typeInto } from './width.ts';
 
 export interface LoadedLine {
   readonly text: string;
@@ -60,12 +64,18 @@ export interface FindState {
   readonly columns?: Columns;
   readonly range?: readonly [string, string];
   readonly excluded?: 'X' | 'NX';
+  /** Looks only at the picked lines. */
+  readonly picked?: boolean;
+  readonly letterCase?: LetterCase;
+  /** Finds similar text. */
+  readonly fuzzy?: boolean;
 }
 
 interface UndoEntry {
   readonly lines: readonly EditLine[];
   readonly group: number;
   readonly cursor: Cursor;
+  readonly picked: PickState | undefined;
 }
 interface ScreenRow {
   readonly type: 'top' | 'bottom' | 'line' | 'excluded' | 'hex' | 'ruler' | 'empty';
@@ -79,13 +89,24 @@ const FLAG_TEXT: Readonly<Record<string, string>> = {
   prof: '=PROF>', bnds: '=BNDS>', tabs: '=TABS>', mask: '=MASK>',
 };
 export const LC_WIDTH = 6;
+/** First column of the text, when no block lines are before it: see textCol. */
 const TEXT_COL = 8;
-const CMD_COL = 14;
+/** A line that was asked for from outside is shown as this line of the window, counted from 1. */
+const ARRIVAL_ROW = 10;
+/** Block lines of each level. Two levels side by side never have the same color. */
+const BLOCK_COLORS: readonly Color[] = ['blue', 'yellow', 'pink', 'turquoise'];
 /** Marks a line command position the user has not typed on. */
 const UNTYPED = '\0';
 const UNDO_LIMIT = 500;
 /** Commands that go to another screen. This session must not run what is typed after them. */
-const LEAVES_SCREEN = /^\s*(BUILTIN\s+)*(SPLIT|SWAP|START)\b/i;
+const LEAVES_SCREEN = /^\s*(BUILTIN\s+)*(SPLIT|SWAP|START|AI)(?=\s|$)/i;
+
+/** Data lines that others replace. `start` counts data lines from 0, before any of the changes. */
+export interface LineChange {
+  readonly start: number;
+  readonly removed: readonly string[];
+  readonly added: readonly string[];
+}
 
 export interface SessionOptions {
   /** What Enter does in the data area: ISPF processing, or a new line. */
@@ -96,6 +117,8 @@ export interface SessionOptions {
 
 export class EditSession {
   readonly store = new LineStore();
+  /** The lines that the user picked with the line commands P and PP. */
+  readonly picked = new PickedLines(this.store);
   profile: EditProfile;
   cursor: Cursor = { zone: 'cmd', id: 0, col: 0 };
   /** Array index of the first displayed line; -1 shows the Top of Data marker. */
@@ -105,7 +128,15 @@ export class EditSession {
   command = '';
   scrollAmount = 'CSR';
   message: Message | undefined;
-  showLong = false;
+  private readonly long = new LongText();
+  /** True while the long form of the message is on the screen. */
+  get showLong(): boolean {
+    return this.long.shown;
+  }
+  set showLong(on: boolean) {
+    this.long.hide();
+    if (on) this.long.next();
+  }
   alarm = false;
   insertMode = true;
   private insertDefault = true;
@@ -115,6 +146,8 @@ export class EditSession {
   wrapPending = false;
   lastWasChange = false;
   highlightFind = false;
+  /** The line of arriveAt(). Its place is kept while the window gets its size, until the first key. */
+  private arrived: { readonly line: EditLine; readonly place: boolean } | undefined;
   findCounts: readonly [number, number] = [0, 0];
   changeCounts: readonly [number, number] = [0, 0];
   excludeCounts: readonly [number, number] = [0, 0];
@@ -131,6 +164,8 @@ export class EditSession {
   asked = false;
   anchor: { id: number; col: number } | undefined;
   language: HiliteLanguage = 'DEFAULT';
+  /** The language for SHOWBLOCKS, which HILITE OFF does not turn off. */
+  blockLanguage: HiliteLanguage = 'DEFAULT';
   /** The command line holds a macro, which may use line commands of its own. */
   macroCommandPending = false;
   /** Insert lines were opened during this Enter, so they must stay. */
@@ -147,8 +182,15 @@ export class EditSession {
   private group = 1;
   private markKey = '';
   private readonly typed = new Set<number>();
+  /** Lines that were typed on. With CAPS, the next Enter changes them to upper case. */
+  get typedLines(): ReadonlySet<number> {
+    return this.typed;
+  }
   private editedSpecial = false;
   private layout: ScreenRow[] = [];
+  /** Where the last screen had the command field, and the first column of the command in it. */
+  private commandLine: CommandLine = { col: 14, width: 48, scroll: 75 };
+  private commandShift = 0;
   private history: string[] = [];
   private historyAt = -1;
   /**
@@ -176,6 +218,7 @@ export class EditSession {
   refreshLanguage(): void {
     const h = this.profile.hilite;
     this.language = h === 'AUTO' ? detectLanguage(this.type, this.store.lines) : h;
+    this.blockLanguage = h === 'OFF' ? detectLanguage(this.type, this.store.lines) : this.language;
   }
 
   // ---------------------------------------------------------------- state
@@ -244,7 +287,7 @@ export class EditSession {
     const lines = this.store.snapshot();
     // Scrolling and other steps without a change must not use up the history.
     if (this.undoStack.at(-1)?.lines === lines) this.undoStack.pop();
-    this.undoStack.push({ lines, group: this.group, cursor: { ...this.cursor } });
+    this.undoStack.push({ lines, group: this.group, cursor: { ...this.cursor }, picked: this.picked.save() });
     if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
   }
 
@@ -259,7 +302,7 @@ export class EditSession {
     while (this.undoStack.at(-1)?.lines === now) this.undoStack.pop();
     let entry = this.undoStack.pop();
     if (!entry) return false;
-    this.redoStack.push({ lines: now, group: entry.group, cursor: { ...this.cursor } });
+    this.redoStack.push({ lines: now, group: entry.group, cursor: { ...this.cursor }, picked: this.picked.save() });
     while (wholeInteraction && this.undoStack.at(-1)?.group === entry.group) {
       entry = this.undoStack.pop() ?? entry;
     }
@@ -276,17 +319,23 @@ export class EditSession {
     this.dropStaleRedo();
     const entry = this.redoStack.pop();
     if (!entry) return false;
-    this.undoStack.push({ lines: this.store.snapshot(), group: entry.group, cursor: { ...this.cursor } });
+    this.undoStack.push({ lines: this.store.snapshot(), group: entry.group, cursor: { ...this.cursor }, picked: this.picked.save() });
     this.restore(entry);
     return true;
   }
 
   private restore(entry: UndoEntry): void {
     this.store.restore(entry.lines);
+    this.picked.restore(entry.picked);
     this.redoVersion = this.store.version;
     this.markKey = '';
     if (this.store.indexOf(entry.cursor.id) >= 0) this.cursor = { ...entry.cursor };
     this.clampTop();
+    // The next key would otherwise change a place that cannot be seen.
+    const index = this.cursorIndex();
+    if (index < 0) return;
+    this.showLine(index);
+    if (this.cursor.zone === 'text') this.showColumn();
   }
 
   // -------------------------------------------------------------- layout
@@ -294,8 +343,49 @@ export class EditSession {
   get dataRows(): number {
     return Math.max(1, this.rows - 2 - (this.showCols ? 1 : 0));
   }
+  /** Screen column where the text starts: after the line numbers, the block lines and a blank. */
+  private get textCol(): number {
+    return TEXT_COL + this.blockWidth;
+  }
   get textWidth(): number {
-    return this.cols - TEXT_COL;
+    return this.cols - this.textCol;
+  }
+
+  private readonly blocks = new BlockFinder();
+  /** Columns for block lines as the last screen had them, which is what a mouse click refers to. */
+  private blockWidth = 0;
+  private deepest = 0;
+  /** Enter or a scroll command has come since the last screen, so the text may move sideways. */
+  private gutterMoves = false;
+  private deepestLanguage: HiliteLanguage | undefined;
+
+  /**
+   * Reads the blocks again after a change, and decides how many columns their lines take:
+   * one for each level of the file, but at most a tenth of the width, so that the text keeps
+   * most of it. All lines of the file count, so the text does not jump while scrolling. Nor
+   * does it while typing, when a block has no end yet: the columns change only when every
+   * block is complete, or with a command or the Enter key.
+   */
+  private updateBlocks(): void {
+    const lang = this.blockLanguage;
+    const on = this.profile.showBlocks && hasBlocks(lang);
+    // SHOWBLOCKS was off, or another language needs other columns.
+    const fresh = this.deepestLanguage !== lang;
+    this.deepestLanguage = on ? lang : undefined;
+    if (!on) this.blocks.clear();
+    else {
+      this.blocks.update(this.store.lines, this.store.version, lang);
+      const { depth, complete } = this.blocks;
+      const wider = depth > this.deepest && (complete || this.gutterMoves);
+      const narrower = depth < this.deepest && complete && this.gutterMoves;
+      if (fresh || wider || narrower) this.deepest = depth;
+    }
+    if (!on) this.deepest = 0;
+    this.gutterMoves = false;
+    const width = Math.min(this.deepest, Math.floor(this.cols / 10));
+    if (width === this.blockWidth) return;
+    this.blockWidth = width;
+    if (this.cursor.zone === 'text') this.showColumn();
   }
 
   /** First and last index of the excluded block around `index`. */
@@ -358,6 +448,11 @@ export class EditSession {
     return row.type === 'top' ? TOP_ID : row.type === 'bottom' ? BOTTOM_ID : this.store.at(row.index)?.id ?? 0;
   }
 
+  /** The line in each row of the window. */
+  visibleIds(): number[] {
+    return this.buildLayout().map((r) => this.idAt(r));
+  }
+
   /** Array index the cursor is on, or -1 when it is not on a line. */
   cursorIndex(): number {
     if (this.cursor.zone !== 'lc' && this.cursor.zone !== 'text') return -1;
@@ -378,9 +473,44 @@ export class EditSession {
     const line = this.store.at(index);
     if (!line) return;
     this.cursor = { zone: 'text', id: line.id, col };
+    this.showLine(index);
+    this.showColumn();
+  }
+
+  /** Scrolls only when the line is off screen. */
+  private showLine(index: number): void {
     // ISPF shows a line found off screen as the second data line.
     if (!this.isVisible(index)) this.top = this.step(index, -1);
+    // With HEX ON the line before it can fill a low window.
+    if (!this.isVisible(index)) this.top = index;
+  }
+
+  /**
+   * Shows a line that was asked for from outside, such as `ispf file +23`: as the tenth
+   * line, or in the middle of a low window, and highlighted until the next Enter.
+   */
+  arriveAt(index: number, col: number): void {
+    if (this.store.at(index)?.excluded) this.store.update(index, { excluded: false });
+    const line = this.store.at(index);
+    if (!line) return;
+    this.cursor = { zone: 'text', id: line.id, col: clusterStart(line.text, Math.min(col, line.text.length)) };
+    this.arrived = { line, place: true };
+    this.placeArrived();
     this.showColumn();
+  }
+
+  private placeArrived(): void {
+    const index = this.arrived ? this.store.indexOf(this.arrived.line.id) : -1;
+    if (index < 0) return;
+    let above = Math.min(ARRIVAL_ROW, Math.ceil(this.dataRows / 2)) - 1;
+    this.top = index;
+    // Near the top of the file there are fewer lines above it, and with HEX ON each has four rows.
+    while (this.top >= 0) {
+      const previous = this.step(this.top, -1);
+      above -= this.rowHeight(previous);
+      if (above < 0) break;
+      this.top = previous;
+    }
   }
 
   /** Text of the line with the cursor. */
@@ -409,6 +539,7 @@ export class EditSession {
 
   scroll(direction: 'UP' | 'DOWN' | 'LEFT' | 'RIGHT', amountText = ''): boolean {
     const amount = (amountText || this.scrollAmount || 'CSR').toUpperCase();
+    this.gutterMoves = true;
     const vertical = direction === 'UP' || direction === 'DOWN';
     const page = vertical ? this.dataRows : this.textWidth;
     const kind = /^\d+$/.test(amount) ? 'N' : amount.charAt(0);
@@ -481,7 +612,9 @@ export class EditSession {
     if (this.cursor.zone !== 'text' && this.cursor.zone !== 'lc') return;
     const rows = this.buildLayout();
     if (rows.some((r) => r.type !== 'empty' && r.type !== 'ruler' && this.idAt(r) === this.cursor.id)) return;
-    const first = rows.find((r) => r.type === 'line') ?? rows.find((r) => r.type === 'top' || r.type === 'bottom' || r.type === 'excluded');
+    // A line that was hidden is behind the row that stands for it.
+    const index = this.cursorIndex();
+    const first = rows.find((r) => r.type === 'excluded' && index >= r.index && index < r.index + r.count) ?? rows.find((r) => r.type === 'line') ?? rows.find((r) => r.type === 'top' || r.type === 'bottom' || r.type === 'excluded');
     if (first) this.cursor.id = this.idAt(first);
   }
 
@@ -489,7 +622,10 @@ export class EditSession {
 
   /** Handles one event. `keys` maps function keys to commands. */
   async handle(event: InputEvent, keys: (n: number) => string = () => ''): Promise<void> {
+    const { top } = this;
     if (event.type !== 'resize') this.alarm = false;
+    if (event.type !== 'resize' && this.arrived) this.arrived = event.type === 'key' && event.key === 'Enter' ? undefined : { ...this.arrived, place: false };
+    if (event.type === 'text' || event.type === 'paste' || event.type === 'key') this.long.hideOver(this.screenPosition().row);
     switch (event.type) {
       case 'text': this.type_(event.text); break;
       case 'paste': this.pasteText(event.text); break;
@@ -506,12 +642,31 @@ export class EditSession {
           default: this.move(event.key, !!event.shift);
         }
     }
+    if (event.type === 'resize') return;
+    // Nobody should type into a line that cannot be seen. After scrolling the cursor goes to a
+    // visible line. When HEX or COLS took rows, the line of the cursor comes back into view.
+    if (this.top === top && this.cursorIndex() >= 0) this.showLine(this.cursorIndex());
+    this.keepCursorVisible();
   }
 
   resize(rows: number, cols: number): void {
-    // A split screen can be as low as 4 rows.
-    this.rows = Math.max(4, rows);
-    this.cols = Math.max(40, cols);
+    const wanted = { rows: Math.max(MIN_ROWS, rows), cols: Math.max(MIN_COLS, cols) };
+    if (wanted.rows === this.rows && wanted.cols === this.cols) return;
+    const { zone } = this.cursor;
+    const onLine = zone === 'text' || zone === 'lc';
+    const visible = (): boolean => this.layout.some((r) => r.type !== 'empty' && r.type !== 'ruler' && this.idAt(r) === this.cursor.id);
+    // The rows as they are in the old size. A line that was out of view there stays so.
+    this.layout = this.buildLayout();
+    const keep = onLine && visible();
+    Object.assign(this, wanted);
+    if (this.arrived?.place) this.placeArrived();
+    this.layout = this.buildLayout();
+    // In a lower window the line of the cursor can be below the last row: scroll only as far as needed.
+    while (keep && !visible() && this.top < this.store.length) {
+      this.top = this.step(this.top, 1);
+      this.layout = this.buildLayout();
+    }
+    if (zone === 'text') this.showColumn();
   }
 
   /** New, empty files open with blank insert lines that fill the screen. */
@@ -543,7 +698,7 @@ export class EditSession {
       return;
     }
     if (verb === 'HELP') {
-      this.showLong = !!this.message && !this.showLong;
+      if (!this.message || !this.long.next()) this.long.hide();
       return;
     }
     await this.enter(typed ? `${command} ${typed}` : command);
@@ -559,6 +714,7 @@ export class EditSession {
   /** Processes the screen: typed data first, then line commands, then the command line. */
   async enter(override?: string, scrolling = false): Promise<void> {
     const typedCommand = override ?? this.command;
+    this.gutterMoves = true;
     this.message = undefined;
     this.asked = false;
     this.endStep();
@@ -630,8 +786,11 @@ export class EditSession {
     if (this.marks.pending && !this.message) {
       this.setMessage(this.marks.pending, 'A line command is waiting for its other half. RESET cancels it.', 'warning');
     }
+    const redoable = this.store.version === this.redoVersion;
     if (!failed && !scrolling && !this.insertedLines) this.finishInserts(wasText ? at : -1);
     this.fillEmpty();
+    // Blank insert lines that go or come here are no change of the user, so REDO stays possible.
+    if (redoable) this.redoVersion = this.store.version;
     this.clampTop();
     if (this.cursor.id > 0 && this.store.indexOf(this.cursor.id) < 0) this.cursor = { zone: 'cmd', id: 0, col: 0 };
     this.group++;
@@ -642,9 +801,73 @@ export class EditSession {
     if (processLineCommands(this).inserted) this.insertedLines = true;
   }
 
+  /**
+   * Replaces data lines as one step for UNDO, and shows the first change. The changes must
+   * be in the order of the file. Replaced lines keep their labels and line ends.
+   */
+  applyChanges(changes: readonly LineChange[]): void {
+    if (this.readOnly) throw new CommandError('Read only', 'The file is open for browsing and cannot be changed');
+    this.endStep();
+    this.group++;
+    this.checkpoint('');
+    const limit = this.profile.lrecl;
+    // Text that is too long for fixed-length records is kept and flagged, never cut.
+    const flag = (text: string): 'ERR' | 'CHG' => (limit && text.length > limit ? 'ERR' : 'CHG');
+    const make = (texts: readonly string[]): EditLine[] => texts.map((t) => this.store.make(t, 'data', { flag: flag(t) }));
+    const empty = !this.store.dataCount;
+    const out: EditLine[] = [];
+    let at = 0;
+    let n = 0;
+    let first: number | undefined;
+    /** Lines that a change adds after a picked line. They stand for picked text, so they are picked too. */
+    const grown: number[] = [];
+    /** New lines without old ones go in front of the data line that now has their place. */
+    const insertHere = (): void => {
+      for (let c = changes[at]; c && !c.removed.length && c.start === n; c = changes[++at]) { first ??= out.length; for (const l of make(c.added)) out.push(l); }
+    };
+    for (const line of this.store.lines) {
+      if (line.kind !== 'data') {
+        // The lines for typing into an empty file have served their purpose.
+        if (!empty || line.kind !== 'insert') out.push(line);
+        continue;
+      }
+      insertHere();
+      const change = changes[at];
+      const k = change ? n - change.start : -1;
+      n++;
+      if (!change || k < 0) { out.push(line); continue; }
+      first ??= out.length;
+      const text = change.added[k];
+      if (text === undefined) this.lineCommands.delete(line.id);
+      else out.push({ ...line, text, flag: flag(text), excluded: false, fresh: false });
+      if (k < change.removed.length - 1) continue;
+      const more = make(change.added.slice(change.removed.length));
+      if (more.length && this.picked.has(line.id)) for (const l of more) grown.push(l.id);
+      for (const l of more) out.push(l);
+      at++;
+    }
+    insertHere();
+    this.store.replaceAll(out);
+    if (grown.length) this.picked.add(grown);
+    this.fillEmpty();
+    // After a deletion at the end there is no line at that place any more.
+    const shown = Math.min(first ?? 0, this.store.length - 1);
+    this.clampTop();
+    this.show(shown, 0);
+    // What is typed next belongs to another step.
+    this.endStep();
+    this.group++;
+  }
+
   clearLineCommands(): void {
     this.lineCommands.clear();
     this.marks = {};
+  }
+
+  /** Takes commands out of the list for RETRIEVE, when they hold something that must not be shown again. */
+  forgetCommands(which: (command: string) => boolean): void {
+    this.history = this.history.filter((h) => !which(h));
+    this.historyAt = -1;
   }
 
   /** Runs one primary command; errors become messages. Returns the return code. */
@@ -738,8 +961,17 @@ export class EditSession {
     const next = this.store.make(indent + line.text.slice(at).trimStart(), 'data', eol === undefined ? {} : { eol });
     this.store.update(index, { text: at < line.text.length ? head.trimEnd() : line.text, kind: 'data' });
     this.store.splice(index + 1, 0, [next]);
+    this.followSplit(line, head, next, line.text.slice(at));
     this.show(index + 1, indent.length);
     this.group++;
+  }
+
+  /** Tells the selection that `line` was split: it kept `head`, and `below` has `tail`. */
+  private followSplit(line: EditLine, head: string, below: EditLine | undefined, tail: string): void {
+    this.picked.follow([
+      { line, from: [{ id: line.id, text: head }], emptied: !!tail.trim() },
+      ...(below ? [{ line: below, from: [{ id: line.id, text: tail }] }] : []),
+    ]);
   }
 
   // ------------------------------------- operations shared with macros
@@ -791,14 +1023,53 @@ export class EditSession {
     const count = this.paragraphAt(index);
     const lines = this.store.lines.slice(index, index + count);
     if (!lines.length) return 0;
-    const to = Math.min(b.right, width || (b.right === Infinity ? this.textWidth : b.right));
+    const to = Math.min(b.right, width || (b.right === Infinity ? this.cols - TEXT_COL : b.right));
     const out = flow(lines.map((l) => l.text), to, b);
     const eol = lines[0]?.eol;
-    this.store.splice(index, count, out.map((t, i) => {
+    const flowed = out.map((t, i) => {
       const old = lines[i];
       return old ? { ...old, text: t } : this.store.make(t, 'data', eol === undefined ? {} : { eol });
-    }));
+    });
+    // Asked before the change, because the only picked line can be gone after it and its text in another one.
+    const { any } = this.picked;
+    this.store.splice(index, count, flowed);
+    if (any) this.followFlow(lines, flowed, b);
     return out.length;
+  }
+
+  /**
+   * Text of picked lines may be in other lines after a reflow. A reflow only changes the blanks
+   * between the words, so the count of the other characters in front of a piece of text tells
+   * which line it was in. Text outside of the bounds stays on its line.
+   */
+  private followFlow(before: readonly EditLine[], after: readonly EditLine[], b: Bounds): void {
+    const spans = (lines: readonly EditLine[]): { text: string; at: { from: number; to: number; outside: string }[] } => {
+      let text = '';
+      const at = lines.map((line) => {
+        const [start, body, end] = splitAtBounds(line.text, b);
+        const from = text.length;
+        text += body.replace(/\s+/g, '');
+        return { from, to: text.length, outside: start + end };
+      });
+      return { text, at };
+    };
+    const old = spans(before);
+    const now = spans(after);
+    // Should this ever not be a plain reflow, then every line may have text of every other one.
+    const same = old.text === now.text;
+    const unsure = !same && before.some((l) => !this.picked.has(l.id)) ? before.filter((l) => !this.picked.has(l.id)) : before;
+    let first = 0;
+    this.picked.follow(after.map((line, i) => {
+      if (!same) return { line, from: unsure };
+      const here = now.at[i]!;
+      const own = before[i];
+      const from = own ? [{ id: own.id, text: old.at[i]!.outside }] : [];
+      while (first < before.length && old.at[first]!.to <= here.from) first++;
+      for (let k = first; k < before.length && old.at[k]!.from < here.to; k++) {
+        from.push({ id: before[k]!.id, text: old.text.slice(Math.max(here.from, old.at[k]!.from), Math.min(here.to, old.at[k]!.to)) });
+      }
+      return { line, from };
+    }));
   }
 
   /** Number of lines in the paragraph that starts at `index`. */
@@ -831,14 +1102,18 @@ export class EditSession {
     const head = body.slice(0, at).trimEnd();
     // Text outside the bounds stays on the first line.
     this.store.update(index, { text: before + (after ? head.padEnd(body.length) + after : head) });
+    const below = tail.trim() ? this.store.make(' '.repeat(left) + indent + tail, 'data', { eol: line.eol }) : undefined;
+    if (below) this.store.splice(index + 1, 0, [below]);
+    this.followSplit(line, before + head + after, below, tail);
+    // After that, so that these are picked only when they are between two picked halves or inside of a block.
     const add = Array.from({ length: blank }, () => this.store.make(this.profile.maskLine, 'insert'));
-    this.store.splice(index + 1, 0, [...add, ...(tail.trim() ? [this.store.make(' '.repeat(left) + indent + tail, 'data', { eol: line.eol })] : [])]);
+    this.store.splice(index + 1, 0, add);
     const first = add[0];
     if (first) this.cursor = { zone: 'text', id: first.id, col: left + indent.length };
   }
 
   rulerText(): string {
-    return ruler(0, this.textWidth);
+    return ruler(0, this.cols - TEXT_COL);
   }
 
   boundsText(): string {
@@ -851,26 +1126,20 @@ export class EditSession {
 
   private screenPosition(): { row: number; col: number } {
     const c = this.cursor;
-    if (c.zone === 'cmd') return { row: 1, col: CMD_COL + columnMap(this.command).toColumn(c.col) };
-    if (c.zone === 'scroll') return { row: 1, col: this.scrollCol + c.col };
+    if (c.zone === 'cmd') return { row: 1, col: this.commandLine.col + columnMap(this.command).toColumn(c.col) - this.commandShift };
+    if (c.zone === 'scroll') return { row: 1, col: (this.commandLine.scroll ?? this.commandLine.col) + c.col };
     const i = this.layout.findIndex((r) => (r.type === 'line' || r.type === 'top' || r.type === 'bottom' || r.type === 'excluded') && this.idAt(r) === c.id);
-    if (i < 0) return { row: 1, col: CMD_COL };
-    return { row: i + 2, col: c.zone === 'lc' ? 1 + c.col : TEXT_COL + columnMap(this.cursorText).toColumn(c.col) - this.left };
-  }
-
-  private get scrollCol(): number {
-    return this.cols - 5;
-  }
-  private get commandWidth(): number {
-    return this.cols - 18 - CMD_COL;
+    if (i < 0) return { row: 1, col: this.commandLine.col };
+    return { row: i + 2, col: c.zone === 'lc' ? 1 + c.col : this.textCol + columnMap(this.cursorText).toColumn(c.col) - this.left };
   }
 
   /** Moves the cursor to the field nearest to a screen position. */
   private place(row: number, col: number): void {
     if (row <= 1) {
-      this.cursor = col >= this.scrollCol
-        ? { zone: 'scroll', id: 0, col: Math.min(3, col - this.scrollCol) }
-        : { zone: 'cmd', id: 0, col: Math.max(0, Math.min(this.command.length, columnMap(this.command).toIndex(col - CMD_COL))) };
+      const { scroll } = this.commandLine;
+      this.cursor = scroll !== undefined && col >= scroll
+        ? { zone: 'scroll', id: 0, col: Math.min(3, col - scroll) }
+        : { zone: 'cmd', id: 0, col: Math.max(0, Math.min(this.command.length, columnMap(this.command).toIndex(this.commandShift + col - this.commandLine.col))) };
       return;
     }
     let r = Math.min(row - 2, this.layout.length - 1);
@@ -878,9 +1147,9 @@ export class EditSession {
     const at = this.layout[r];
     if (!at || at.type === 'ruler') return;
     const id = this.idAt(at);
-    this.cursor = col < TEXT_COL - 1 || at.type !== 'line'
+    this.cursor = col < this.textCol - 1 || at.type !== 'line'
       ? { zone: 'lc', id, col: Math.max(0, Math.min(LC_WIDTH - 1, col - 1)) }
-      : { zone: 'text', id, col: this.indexAt(this.store.at(at.index)?.text ?? '', this.left + Math.max(0, col - TEXT_COL)) };
+      : { zone: 'text', id, col: this.indexAt(this.store.at(at.index)?.text ?? '', this.left + Math.max(0, col - this.textCol)) };
   }
 
   private mouse(action: 'down' | 'drag', row: number, col: number): void {
@@ -892,12 +1161,12 @@ export class EditSession {
       return;
     }
     // A selection that starts in the line numbers begins at the start of that line's text.
-    const leaves = col >= TEXT_COL || (row > 1 && row !== this.screenPosition().row);
+    const leaves = col >= this.textCol || (row > 1 && row !== this.screenPosition().row);
     if (this.cursor.zone === 'lc' && leaves && this.store.at(this.cursorIndex())) {
       this.cursor = { zone: 'text', id: this.cursor.id, col: this.indexAt(this.cursorText, this.left) };
     }
     if (this.cursor.zone === 'text') this.anchor ??= { id: this.cursor.id, col: this.cursor.col };
-    if (this.anchor) this.place(Math.max(2, row), Math.max(TEXT_COL, col));
+    if (this.anchor) this.place(Math.max(2, row), Math.max(this.textCol, col));
   }
 
   private move(key: string, shift: boolean): void {
@@ -960,7 +1229,7 @@ export class EditSession {
     }
     const c = this.cursor;
     const kept = this.goal?.id === c.id && this.goal.col === c.col ? this.goal.column : undefined;
-    const column = c.zone === 'text' ? kept ?? p.col - TEXT_COL + this.left : undefined;
+    const column = c.zone === 'text' ? kept ?? p.col - this.textCol + this.left : undefined;
     this.place(row, p.col);
     if (column === undefined || this.cursor.zone !== 'text') return;
     this.cursor.col = this.indexAt(this.cursorText, column);
@@ -985,10 +1254,10 @@ export class EditSession {
         }
       }
     }
-    if (c.zone === 'cmd') { this.cursor = { zone: 'scroll', id: 0, col: 0 }; return; }
+    if (c.zone === 'cmd' && this.commandLine.scroll !== undefined) { this.cursor = { zone: 'scroll', id: 0, col: 0 }; return; }
     const line = this.store.at(this.cursorIndex());
     if (c.zone === 'lc' && line && !line.excluded) { this.cursor = { zone: 'text', id: c.id, col: this.indexAt(line.text, this.left) }; return; }
-    const from = c.zone === 'scroll' ? -1 : this.screenPosition().row - 2;
+    const from = c.zone === 'scroll' || c.zone === 'cmd' ? -1 : this.screenPosition().row - 2;
     const next = this.layout.slice(from + 1).find((r) => this.isTabStop(r));
     this.cursor = next ? { zone: 'lc', id: this.idAt(next), col: 0 } : { zone: 'cmd', id: 0, col: 0 };
   }
@@ -1141,6 +1410,7 @@ export class EditSession {
     const col = previous.text.length;
     this.store.update(index - 1, { text: previous.text + line.text, eol: line.eol });
     this.store.splice(index, 1);
+    this.picked.follow([{ line: previous, from: [previous, line] }]);
     this.show(index - 1, col);
   }
 
@@ -1203,6 +1473,8 @@ export class EditSession {
       }
       this.store.update(s.a, { text: first.text.slice(0, s.ac).padEnd(Math.min(s.ac, first.text.length)) + last.text.slice(s.bc) });
       this.store.splice(s.a + 1, s.b - s.a, keep);
+      // The rest of the last line is in the first one now.
+      this.picked.follow([{ line: first, from: [{ id: first.id, text: first.text.slice(0, s.ac) }, { id: last.id, text: last.text.slice(s.bc) }] }]);
     }
     this.show(s.a, s.ac);
   }
@@ -1232,12 +1504,14 @@ export class EditSession {
     const tail = line.text.slice(at);
     const last = parts.pop() ?? '';
     this.store.update(index, { kind: 'data', text: head + (parts.shift() ?? '') });
-    const add = parts.map((p) => this.store.make(p));
     // A trailing line break in the clipboard must not add an empty line after the text.
-    if (last || tail) add.push(this.store.make(last + tail));
-    this.store.splice(index + 1, 0, add);
-    if (last || tail) this.show(index + add.length, last.length);
-    else this.show(index + add.length, this.store.at(index + add.length)?.text.length ?? 0);
+    const below = last || tail ? this.store.make(last + tail) : undefined;
+    if (below) this.store.splice(index + 1, 0, [below]);
+    this.followSplit(line, head, below, tail);
+    // After that, so that pasted lines are picked only between two picked halves or inside of a block.
+    this.store.splice(index + 1, 0, parts.map((p) => this.store.make(p)));
+    const end = index + parts.length + (below ? 1 : 0);
+    this.show(end, below ? last.length : this.store.at(end)?.text.length ?? 0);
   }
 
   /**
@@ -1301,33 +1575,32 @@ export class EditSession {
 
   render(): ScreenFrame {
     const g = new Grid(this.rows, this.cols);
-    const white: Style = { fg: 'white' };
+    this.updateBlocks();
     this.layout = this.buildLayout();
-    const right = `COLUMNS ${String(this.left + 1).padStart(3, '0')} ${String(this.left + this.textWidth).padStart(3, '0')}`;
-    const message = messageText(keepStart(this.message?.short ?? '', 32));
-    const tail = message || right;
-    const room = this.cols - textColumns(tail) - 2;
-    const verb = this.readOnly ? 'BROWSE' : 'EDIT';
-    const space = room - verb.length - 8;
-    // A long path keeps its end, where the file name is.
-    const name = keepEnd(this.name, space);
-    g.put(0, 1, padColumns(`${verb} ---- ${name} `, room - 1, '-') + ' ', white);
-    g.put(0, room + 1, tail, white);
+    const range = `${String(this.left + 1).padStart(3, '0')} ${String(this.left + this.textWidth).padStart(3, '0')}`;
+    drawTitleRow(g, {
+      kind: this.readOnly ? 'BROWSE' : 'EDIT', dashes: '----',
+      // A long path keeps its end, where the file name is.
+      name: (width) => keepEnd(this.name, width),
+      message: messageText(this.message?.short ?? ''), tails: [`COLUMNS ${range}`, `COL ${range}`, range, ''],
+    });
 
-    g.put(1, 1, 'COMMAND ===>', white);
-    const shift = this.cursor.zone === 'cmd' ? fieldShift(this.command, this.cursor.col, this.commandWidth) : 0;
-    g.field(1, CMD_COL, this.commandWidth, sliceColumns(this.command, shift, this.commandWidth), 'red');
-    g.put(1, this.cols - 17, 'SCROLL ===>', white);
-    g.field(1, this.scrollCol, 4, this.scrollAmount, 'red');
+    this.commandLine = drawCommandLine(g);
+    const { col, width, scroll } = this.commandLine;
+    // The field for SCROLL goes away in a very narrow window, and the cursor with it.
+    if (scroll === undefined && this.cursor.zone === 'scroll') this.cursor = { zone: 'cmd', id: 0, col: 0 };
+    this.commandShift = this.cursor.zone === 'cmd' ? fieldShift(this.command, this.cursor.col, width) : 0;
+    g.field(1, col, width, sliceColumns(this.command, this.commandShift, width), 'red');
+    if (scroll !== undefined) g.field(1, scroll, 4, this.scrollAmount, 'red');
 
     const color = highlighter(this.store.lines, Math.max(0, this.top), this.language);
     const matcher = this.findMatcher();
     this.layout.forEach((row, i) => this.renderRow(g, i + 2, row, color, matcher));
+    this.renderBlocks(g);
     this.renderSelection(g);
 
-    if (this.showLong && this.message) g.put(2, 1, padColumns(this.message.long, this.cols - 1), white);
-    const p = this.screenPosition();
-    return g.frame(this.cursor.zone === 'cmd' ? { row: 1, col: p.col - shift } : p, `${this.name} - ISPF`, { insertMode: this.insertMode && this.insertsHere(), alarm: this.alarm });
+    if (this.message) this.long.draw(g, this.message.long);
+    return g.frame(this.screenPosition(), `${this.name} - ISPF`, { insertMode: this.insertMode && this.insertsHere(), alarm: this.alarm });
   }
 
   private findMatcher(): ((text: string) => [number, number][]) | undefined {
@@ -1342,15 +1615,18 @@ export class EditSession {
   }
 
   /** Supplied by the primary command module, which owns how strings are compiled. */
-  compiled: (f: FindState) => { re: RegExp; cols: Columns } = () => {
+  compiled: (f: FindState) => { re: RegExp | FuzzyMatcher; cols: Columns } = () => {
     throw new Error('find engine not initialized');
   };
 
   private renderRow(g: Grid, at: number, row: ScreenRow, color: ReturnType<typeof highlighter>, matcher: ReturnType<EditSession['findMatcher']>): void {
     const id = this.idAt(row);
     const typed = this.lineCommands.get(id);
+    // Picked lines are marked in the line numbers, so the text keeps its colors, FIND hits and
+    // selection. Reversed cells can be seen in every theme, also in one color or without any.
+    const picked = this.picked.any && this.rowPicked(row);
     const prefix = (base: string, fg: Color = 'red'): void => {
-      const lcStyle: Style = { fg: typed ? 'red' : fg, input: true };
+      const lcStyle: Style = { fg: typed ? 'red' : fg, input: true, ...(picked ? { reverse: true } : {}) };
       g.put(at, 1, base.padEnd(LC_WIDTH).slice(0, LC_WIDTH), lcStyle);
       if (typed) [...typed].forEach((ch, i) => { if (ch !== UNTYPED) g.put(at, 1 + i, ch, lcStyle); });
     };
@@ -1358,27 +1634,29 @@ export class EditSession {
     if (row.type === 'empty') return;
     if (row.type === 'ruler') {
       g.put(at, 1, '=COLS>', { fg: 'red' });
-      g.put(at, TEXT_COL, ruler(this.left, w), { fg: 'white' });
+      g.put(at, this.textCol, ruler(this.left, w), { fg: 'white' });
       return;
     }
     if (row.type === 'top' || row.type === 'bottom') {
       prefix('******');
-      const label = row.type === 'top' ? ' TOP OF DATA ' : ' BOTTOM OF DATA ';
-      const side = Math.floor((w - label.length) / 2);
-      g.put(at, TEXT_COL, ('*'.repeat(side) + label).padEnd(w, '*'), { fg: 'blue' });
+      // These rows look the same with and without block lines.
+      const wide = this.cols - TEXT_COL;
+      const label = fitting(row.type === 'top' ? [' TOP OF DATA ', ' TOP '] : [' BOTTOM OF DATA ', ' BOTTOM '], wide);
+      const side = Math.floor((wide - label.length) / 2);
+      g.put(at, TEXT_COL, ('*'.repeat(side) + label).padEnd(wide, '*'), { fg: 'blue' });
       return;
     }
     if (row.type === 'excluded') {
       prefix('- - - ');
-      const label = ` ${row.count} LINE(S) NOT DISPLAYED `;
-      g.put(at, TEXT_COL, '-  '.repeat(w).slice(0, Math.max(0, w - label.length)) + label, { fg: 'white' });
+      const label = fitting([` ${row.count} LINE(S) NOT DISPLAYED `, ` ${row.count} HIDDEN `, ` ${row.count} `], w);
+      g.put(at, this.textCol, '-  '.repeat(w).slice(0, Math.max(0, w - label.length)) + label, { fg: 'white' });
       return;
     }
     const line = this.store.at(row.index);
     if (!line) return;
     if (row.type === 'hex') {
-      if (row.part === 3) { g.put(at, TEXT_COL, '-'.repeat(w), { fg: 'blue' }); return; }
-      g.put(at, TEXT_COL, hexDigits(line.text, this.left, w, row.part === 1 ? 0 : 1), { fg: 'turquoise' });
+      if (row.part === 3) { g.put(at, this.textCol, '-'.repeat(w), { fg: 'blue' }); return; }
+      g.put(at, this.textCol, hexDigits(line.text, this.left, w, row.part === 1 ? 0 : 1), { fg: 'turquoise' });
       return;
     }
     if (line.kind === 'insert') prefix("''''''");
@@ -1386,13 +1664,13 @@ export class EditSession {
     else if (this.labelOf(line)) prefix(this.labelOf(line)?.name ?? '');
     else if (line.flag) prefix(`==${line.flag}>`);
     // As in ISPF, only the line with the cursor has a red number.
-    else prefix(String(this.store.numberAt(row.index)).padStart(LC_WIDTH, '0').slice(-LC_WIDTH), this.cursor.zone !== 'cmd' && this.cursor.id === line.id ? 'red' : 'green');
+    else prefix(String(this.store.numberAt(row.index)).padStart(LC_WIDTH, '0').slice(-LC_WIDTH), this.cursor.zone !== 'cmd' && this.cursor.id === line.id ? 'red' : picked ? 'yellow' : 'green');
 
     const editable = !this.readOnly && ['data', 'insert', 'bnds', 'tabs', 'mask'].includes(line.kind);
     const text = line.kind === 'cols' ? ruler(0, Math.max(this.left + w, 80)) : line.text;
     const fg: Color = line.kind === 'data' || line.kind === 'insert' ? 'green' : line.kind === 'note' ? 'blue' : 'white';
     const base: Style = { fg, input: editable };
-    g.put(at, TEXT_COL, sliceColumns(text, this.left, w), base);
+    g.put(at, this.textCol, sliceColumns(text, this.left, w), base);
     if (line.kind !== 'data') return;
     const map = columnMap(text);
     const paint = (start: number, end: number, change: (s: Style) => Style): void => {
@@ -1400,10 +1678,35 @@ export class EditSession {
       const a = Math.max(map.toColumn(start), this.left);
       // Through the last column of the last cluster, also when the text ends inside it.
       const b = Math.min(map.toColumn(map.cluster(end - 1)[1]), this.left + w);
-      if (b > a) g.restyle(at, TEXT_COL + a - this.left, b - a, change);
+      if (b > a) g.restyle(at, this.textCol + a - this.left, b - a, change);
     };
+    // Lines are never changed in place, so the highlight also ends when this one is edited.
+    const arrived = this.arrived?.line === line;
     for (const s of color(row.index)) paint(s.start, s.end, (x) => ({ ...x, fg: s.fg }));
-    for (const [a, b] of matcher?.(line.text) ?? []) paint(a, b, (x) => ({ ...x, fg: 'white', reverse: true }));
+    if (arrived) g.restyle(at, this.textCol, w, (x) => ({ ...x, fg: 'white', reverse: true }));
+    // FIND with the operand for picked lines marks nothing outside of them.
+    const hits = this.find?.picked && !picked ? undefined : matcher?.(line.text);
+    for (const [a, b] of hits ?? []) paint(a, b, (x) => ({ ...x, fg: 'white', reverse: !arrived }));
+  }
+
+  /** True for a picked line, and for hidden lines of which at least one is picked. */
+  private rowPicked(row: ScreenRow): boolean {
+    for (let i = row.index; i < row.index + row.count; i++) if (this.picked.has(this.store.at(i)?.id)) return true;
+    return false;
+  }
+
+  /** The block lines, in the columns between the line numbers and the text. */
+  private renderBlocks(g: Grid): void {
+    if (!this.blockWidth) return;
+    const rows = this.layout.map((row, i) => {
+      if (row.type === 'line') return { first: row.index, last: row.index };
+      if (row.type === 'excluded') return { first: row.index, last: row.index + row.count - 1 };
+      // HEX rows are between their line and the next one, so only blocks that go on pass them.
+      return row.type === 'hex' && i > 0 ? { first: row.index + 0.5, last: row.index + 0.5 } : undefined;
+    });
+    blockLines(this.blocks.blocks, rows, this.blockWidth).forEach((columns, i) => columns.forEach((ch, level) => {
+      if (ch !== ' ') g.put(i + 2, TEXT_COL - 1 + level, ch, { fg: BLOCK_COLORS[level % BLOCK_COLORS.length] ?? 'blue' });
+    }));
   }
 
   private renderSelection(g: Grid): void {
@@ -1417,7 +1720,7 @@ export class EditSession {
       const to = row.index === s.b ? map.toColumn(s.bc) : Math.max(from + 1, textColumns(text));
       const a = Math.max(from, this.left) - this.left;
       const b = Math.min(to - this.left, this.textWidth);
-      if (b > a) g.restyle(i + 2, TEXT_COL + a, b - a, (x) => ({ ...x, reverse: true }));
+      if (b > a) g.restyle(i + 2, this.textCol + a, b - a, (x) => ({ ...x, reverse: true }));
     });
   }
 }

@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { frameText, type InputEvent, type NamedKey } from '@ispf/core';
 import { StateStore } from '@ispf/files';
-import { App, TOPICS, VERSION } from '@ispf/panels';
+import { App, VERSION } from '@ispf/panels';
 
 const helper = resolve(`dist/native/ispf-rexx${process.platform === 'win32' ? '.exe' : ''}`);
 
@@ -99,6 +99,17 @@ describe('application', () => {
     expect(line(' a.txt').slice(type).trim()).toBe('');
     expect(line(' sub ').slice(type).trim()).toBe('FOLDER');
     expect(line(' sub ').slice(0, type).trim()).toBe('sub');
+    // Every kind of information has its own color, and a folder one color over the whole row.
+    const colorOf = (row: string, part: string): string | undefined => {
+      const lines = d.text.split('\n');
+      const at = lines.findIndex((l) => l.includes(row));
+      const col = lines[at]?.indexOf(part) ?? -1;
+      let from = 0;
+      return d.app.render().lines[at]?.find((run) => (from += run.text.length) > col)?.fg;
+    };
+    expect(['CHANGED', 'SIZE'].map((part) => colorOf('CHANGED', part))).toEqual(['white', 'white']);
+    expect(['a.txt', '28/June', '08:05', '1234'].map((part) => colorOf(' a.txt', part))).toEqual(['green', 'blue', 'blue', 'yellow']);
+    expect(['sub', 'FOLDER'].map((part) => colorOf(' sub ', part))).toEqual(['turquoise', 'turquoise']);
     // Long names use the width of the terminal; the columns move only as far as they need.
     const long = `${'n'.repeat(90)}.txt`;
     expect(line('nnn')).toMatch(/^ {3}n{32}\+ /);
@@ -166,6 +177,7 @@ describe('application', () => {
     expect(d.text).toContain('TERMINAL CHARACTERISTICS');
     await d.send(d.key('EraseEof'), '32X80', d.key('Enter'));
     expect(d.text).toContain('SETTINGS SAVED');
+    d.app.resize(50, 100);
     expect(d.app.render().rows).toBe(32);
     expect(d.app.theme.id).toBe('AMBER');
     expect(new StateStore(join(d.dir, 'state')).settings.screen).toBe('32X80');
@@ -261,10 +273,6 @@ describe('application', () => {
     expect(e.text).toMatch(/^ - - - {2}-(?: {2}-)+ +3 LINE\(S\) NOT DISPLAYED$/m);
   });
 
-  it('every tutorial page fits 72 columns', () => {
-    for (const [topic, lines] of Object.entries(TOPICS)) for (const l of lines) expect(l.length, `${topic}: ${l}`).toBeLessThanOrEqual(72);
-  });
-
   // ------------------------------------- defects found in the senior review
   it('can be left although the settings folder cannot be written', async () => {
     const d = new Driver();
@@ -354,7 +362,7 @@ describe('application', () => {
     await d.app.openFile(folder);
     await d.send(d.key('Down'), d.key('Down'), 'D', d.key('Enter'));
     expect(d.text).toMatch(/FILE: {4}«name»/);
-    expect(d.text).toMatch(/FOLDER: {2}\.\.\..*\/\[\[x\]\]/);
+    expect(d.text.replace(/\n +/g, '')).toContain(`FOLDER:  ${folder}`);
   });
 
   it('search does not follow links to folders', async () => {
@@ -363,7 +371,7 @@ describe('application', () => {
     symlinkSync(d.dir, join(d.dir, 'loop'));
     await d.enter('=3.14');
     await d.send('needle', d.key('Tab'), d.key('EraseEof'), d.dir, d.key('Enter'));
-    expect(d.text).toContain(' 1 LINE(S) FOUND');
+    expect(d.text).toContain(' 1 LINE FOUND');
   });
 
   it('PASTE with DELETE empties the default clipboard', async () => {

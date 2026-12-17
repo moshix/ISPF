@@ -30,8 +30,8 @@ export type EngineNotice =
 export interface FrameMessage {
   readonly frame: ScreenFrame;
   readonly theme: Theme;
-  /** The user chose a fixed screen size, so the window follows the frame and not the other way round. */
-  readonly fixed: boolean;
+  /** The fixed screen size that the user chose: the window takes this size when the screen has room for it. */
+  readonly fixed: { readonly rows: number; readonly cols: number } | undefined;
 }
 
 export const ZOOMS = ['in', 'out', 'reset'] as const;
@@ -105,7 +105,9 @@ function isRun(v: unknown): v is Run {
 }
 
 export function isFrameMessage(v: unknown): v is FrameMessage {
-  if (!isRecord(v) || typeof v['fixed'] !== 'boolean') return false;
+  if (!isRecord(v)) return false;
+  const fixed = v['fixed'];
+  if (fixed !== undefined && !(isRecord(fixed) && isSize(fixed['rows']) && isSize(fixed['cols']))) return false;
   const frame = v['frame'];
   const theme = v['theme'];
   return isRecord(frame) && isSize(frame['rows']) && isSize(frame['cols']) && Array.isArray(frame['lines'])

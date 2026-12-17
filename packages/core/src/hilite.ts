@@ -25,6 +25,8 @@ const JCL = words('JOB EXEC DD PROC PEND IF THEN ELSE ENDIF INCLUDE JCLLIB OUTPU
 const WORD = /[A-Za-z_@#$][\w@#$]*/y;
 /** A regular expression literal of JavaScript; a slash inside [ ] does not end it. */
 const REGEX = /\/(?![*/])(?:\\.|\[(?:\\.|[^\]\\])*\]|[^/\\[])+\/[a-z]*/y;
+/** A character of C, which is short. Any other quote is part of something else, such as 'a in Rust or 1'000 in C++. */
+const C_CHARACTER = /'(?:\\[^']{1,10}|\\'|[^\\']{1,4})'/y;
 const COBOL_WORD = /[A-Za-z_@#$][\w@#$]*(?:-[A-Za-z0-9]+)*/y;
 
 const EXTENSIONS: Readonly<Record<string, HiliteLanguage>> = {
@@ -111,17 +113,46 @@ function scan(line: EditLine, depth: number, lang: HiliteLanguage): Scan {
   const old = cache.get(line);
   if (old && old.depth === depth && old.lang === lang) return old;
   const spans: ColorSpan[] = [];
-  const out = tokenize(line.text, depth, lang, spans);
+  const out = tokenizeLine(line.text, depth, lang, spans);
   const result: Scan = { depth, out, lang, spans };
   cache.set(line, result);
   return result;
 }
 
-function tokenize(text: string, depthIn: number, lang: HiliteLanguage, spans: ColorSpan[]): number {
+/**
+ * Gets each token of a line outside comments, for the search for blocks: a word, one other
+ * character, a tag such as `<b` or `</b` in HTML, and a quote for a whole string. In a shell
+ * script it gets the text only of words that can be commands, and '' for the others.
+ */
+export type Visit = (token: string, start: number) => void;
+
+const isDigit = (code: number): boolean => code >= 48 && code <= 57;
+
+/**
+ * The program text of a line from a mainframe, without what its compiler ignores: the
+ * numbers of the lines in columns 73 to 80, or in the first columns, where blanks take
+ * their place so that each character keeps its column.
+ */
+export function codeText(text: string, lang: HiliteLanguage): string {
+  const cobol = lang === 'COBOL';
+  if (!cobol && lang !== 'PLI' && lang !== 'REXX' && lang !== 'JCL') return text;
+  // COBOL and JCL can also have the name of the program there, as in PAYR0010.
+  if (text.length >= 80 && isDigit(text.charCodeAt(79)) && (cobol || lang === 'JCL' ? /^[A-Z@#$]{0,4}\d{4,8}\s*$/i : /^\d{8}\s*$/).test(text.slice(72))
+    && text.slice(80).trim() === '') text = text.slice(0, 72);
+  if (cobol) return /^(?=.{0,5}\d)\S{6}(?:[ */-]|$)/.test(text) ? ' '.repeat(6) + text.slice(6) : text;
+  if (lang === 'JCL') return text;
+  if (isDigit(text.charCodeAt(0)) && /^\d{8}(?!\d)/.test(text)) return ' '.repeat(8) + text.slice(8);
+  // PL/I begins in column 2, and column 1 can say how the printer moves the paper.
+  return lang === 'PLI' && /^[01+-]\s*[A-Z%/]/i.test(text) ? ` ${text.slice(1)}` : text;
+}
+
+/** Finds the colors and tokens of one line, and returns the state in which the line ends. */
+export function tokenizeLine(line: string, depthIn: number, lang: HiliteLanguage, spans: ColorSpan[], visit?: Visit): number {
   const add = (start: number, end: number, fg: Color): void => void spans.push({ start, end, fg });
   const syntax = SYNTAX[lang];
-  if (lang === 'HTML') return text.length > MAX_LENGTH ? depthIn : tokenizeHtml(text, depthIn, spans);
-  if (lang === 'SH') return text.length > MAX_LENGTH ? depthIn : tokenizeShell(text, depthIn, spans);
+  const text = codeText(line, lang);
+  if (lang === 'HTML') return text.length > MAX_LENGTH ? depthIn : tokenizeHtml(text, depthIn, spans, visit);
+  if (lang === 'SH') return text.length > MAX_LENGTH ? depthIn : tokenizeShell(text, depthIn, spans, visit);
   if (!syntax) return 0;
   if (text.length > MAX_LENGTH) return depthIn;
   if (lang === 'JS' && text.startsWith('#!')) { add(0, text.length, 'turquoise'); return depthIn; }
@@ -142,6 +173,7 @@ function tokenize(text: string, depthIn: number, lang: HiliteLanguage, spans: Co
       depth = i < text.length ? 0 : IN_BACKQUOTES;
       i = Math.min(text.length, i + 1);
       add(start, i, 'white');
+      visit?.('`', start);
       valueNext = false;
       continue;
     }
@@ -157,17 +189,28 @@ function tokenize(text: string, depthIn: number, lang: HiliteLanguage, spans: Co
       continue;
     }
     const ch = text.charAt(i);
+    // Lines from a mainframe are often filled with blanks up to column 80.
+    if (ch === ' ') { i++; continue; }
     if (syntax.lineComment && text.startsWith(syntax.lineComment, i)) { add(i, text.length, 'turquoise'); break; }
     if (syntax.regex && ch === '/' && valueNext) {
       REGEX.lastIndex = i;
       const literal = REGEX.exec(text)?.[0];
-      if (literal) { add(i, i + literal.length, 'white'); i += literal.length; valueNext = false; continue; }
+      if (literal) { add(i, i + literal.length, 'white'); visit?.("'", i); i += literal.length; valueNext = false; continue; }
+    }
+    if (ch === "'" && lang === 'C') {
+      C_CHARACTER.lastIndex = i;
+      const end = i + (C_CHARACTER.exec(text)?.[0].length ?? 0);
+      if (end > i) add(i, end, 'white');
+      visit?.("'", i);
+      i = Math.max(end, i + 1);
+      continue;
     }
     if (ch === "'" || ch === '"') {
       let end = i + 1;
       while (end < text.length && text.charAt(end) !== ch) end += syntax.escapes && text.charAt(end) === '\\' ? 2 : 1;
       end = Math.min(text.length, end + 1);
       add(i, end, 'white');
+      visit?.("'", i);
       i = end;
       valueNext = false;
       continue;
@@ -180,12 +223,13 @@ function tokenize(text: string, depthIn: number, lang: HiliteLanguage, spans: Co
     if (word) {
       const keyword = syntax.keywords.has(syntax.exactCase ? word : word.toUpperCase());
       if (keyword) add(i, i + word.length, 'red');
+      visit?.(word, i);
       valueNext = keyword && !/^(this|super|null|true|false|undefined)$/.test(word);
       i += word.length;
       continue;
     }
     if (/[-+*/=<>|&%^~!]/.test(ch)) add(i, i + 1, 'yellow');
-    if (/\S/.test(ch)) valueNext = !/[)\]}\d]/.test(ch);
+    if (/\S/.test(ch)) { valueNext = !/[)\]}\d]/.test(ch); visit?.(ch, i); }
     i++;
   }
   return depth;
@@ -207,7 +251,7 @@ const STYLE = /\/\*|"[^"]*"?|'[^']*'?|@[\w-]+|[{}:;]/g;
  * which text follows the open tag (tens: 1 script, 2 style), and the state of the script
  * or style itself (hundreds).
  */
-function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[]): number {
+function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[], visit?: Visit): number {
   const add = (start: number, end: number, fg: Color): void => { if (end > start) spans.push({ start, end, fg }); };
   const match = (re: RegExp, at: number): string | undefined => { re.lastIndex = at; return re.exec(text)?.[0]; };
   let state: Html = stateIn % 10;
@@ -231,9 +275,11 @@ function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[]): number
       const found = rest.search(state === Html.Script ? /<\/script\b/i : /<\/style\b/i);
       const own = found < 0 ? rest : rest.slice(0, found);
       const part: ColorSpan[] = [];
+      const from = i;
+      const inside: Visit | undefined = visit && ((token, start) => visit(token, start + from));
       // The state of JavaScript starts at -1, and this number must not be negative.
-      if (state === Html.Script) inner = tokenize(own, inner - 1, 'JS', part) + 1;
-      else inner = tokenizeStyle(own, inner, part);
+      if (state === Html.Script) inner = tokenizeLine(own, inner - 1, 'JS', part, inside) + 1;
+      else inner = tokenizeStyle(own, inner, part, inside);
       for (const s of part) add(s.start + i, s.end + i, s.fg);
       i += own.length;
       if (found >= 0) { state = Html.Text; inner = 0; }
@@ -242,6 +288,7 @@ function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[]): number
     const ch = text.charAt(i);
     if (state === Html.Tag) {
       if (ch === '>') {
+        visit?.(ch, i);
         add(i, ++i, 'red');
         // The text of a script starts outside any JavaScript comment or string, which is 1 here.
         state = content === 1 ? Html.Script : content === 2 ? Html.Style : Html.Text;
@@ -258,7 +305,7 @@ function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[]): number
       } else {
         const word = match(afterEquals ? UNQUOTED : ATTRIBUTE, i);
         if (word) { add(i, i + word.length, afterEquals ? 'white' : 'pink'); afterEquals = false; }
-        else if (ch === '/') add(i, i + 1, 'red');
+        else if (ch === '/') { add(i, i + 1, 'red'); visit?.(ch, i); }
         i += word?.length ?? 1;
       }
       continue;
@@ -268,6 +315,7 @@ function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[]): number
     const entity = ch === '&' ? match(ENTITY, i) : undefined;
     if (tag) {
       add(i, i + tag.length, 'red');
+      visit?.(tag, i);
       state = Html.Tag;
       content = /^<script$/i.test(tag) ? 1 : /^<style$/i.test(tag) ? 2 : 0;
     } else if (entity) add(i, i + entity.length, 'pink');
@@ -277,7 +325,7 @@ function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[]): number
 }
 
 /** Colors of CSS: comments, strings, rules such as @media, and punctuation. The state is 1 inside a comment. */
-function tokenizeStyle(text: string, stateIn: number, spans: ColorSpan[]): number {
+function tokenizeStyle(text: string, stateIn: number, spans: ColorSpan[], visit?: Visit): number {
   let open = stateIn === 1;
   let i = 0;
   while (i < text.length) {
@@ -295,6 +343,7 @@ function tokenizeStyle(text: string, stateIn: number, spans: ColorSpan[]): numbe
     const end = token.index + token[0].length;
     open = token[0] === '/*';
     const first = token[0].charAt(0);
+    if (/[{};]/.test(first)) visit?.(first, token.index);
     spans.push({ start: token.index, end, fg: open ? 'turquoise' : first === '@' ? 'red' : first === '"' || first === "'" ? 'white' : 'yellow' });
     i = end;
   }
@@ -306,11 +355,12 @@ const enum Shell { Command, SingleQuotes, DoubleQuotes, HereDoc }
 /** End marks of here-documents, because only a number is kept between lines. Their number is their index here. */
 const hereMarks: string[] = [];
 const HERE = /<<(-?)[ \t]*(?:'([^'\s]+)'|"([^"\s]+)"|\\?([A-Za-z_][\w.-]*))/y;
-const VARIABLE = /\$(?:\{[^}]*\}?|[A-Za-z_]\w*|[\d@*#?$!-])/y;
+/** Variables can be nested, as in ${A-"${B}"}. */
+const VARIABLE = /\$(?:\{(?:\$\{(?:\$\{[^{}]*\}|[^{}])*\}|[^}])*\}?|[A-Za-z_]\w*|[\d@*#?$!-])/y;
 const SHELL_WORD = /[^\s;&|()<>"'`$\\]+/y;
 
 /** Colors of sh, bash and similar shells. Keywords count only where a command can start: `echo if` has none. */
-function tokenizeShell(text: string, stateIn: number, spans: ColorSpan[]): number {
+function tokenizeShell(text: string, stateIn: number, spans: ColorSpan[], visit?: Visit): number {
   const add = (start: number, end: number, fg: Color): void => { if (end > start) spans.push({ start, end, fg }); };
   if (stateIn >= Shell.HereDoc) {
     add(0, text.length, 'white');
@@ -385,6 +435,7 @@ function tokenizeShell(text: string, stateIn: number, spans: ColorSpan[]): numbe
       const keyword = (commandNext && SH.has(word)) || (inNext && word === 'in');
       if (keyword) add(i, i + word.length, 'red');
       else if (/^(?:[{}!]|\[\[?|\]\]?|==?|=~|!=)$/.test(word)) add(i, i + word.length, 'yellow');
+      visit?.(commandNext ? word : '', i);
       if (commandNext && /^(for|case|select)$/.test(word)) inNext = true;
       else if (word === 'in') inNext = false;
       // An assignment before a command, as in LANG=C sort, keeps the place of the command.

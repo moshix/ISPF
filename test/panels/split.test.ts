@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { frameText, type InputEvent, type NamedKey } from '@ispf/core';
+import { PICK, frameText, type InputEvent, type NamedKey } from '@ispf/core';
 import { StateStore } from '@ispf/files';
 import { App } from '@ispf/panels';
 
@@ -144,10 +144,30 @@ describe('split screen', () => {
     for (const [rows, cols] of [[8, 40], [9, 40], [24, 80], [60, 200]] as const) {
       d.app.resize(rows, cols);
       const { lines, cursor } = d.app.render();
-      // Smaller windows than 16 by 60 show a smaller text instead.
-      expect(lines).toHaveLength(Math.max(16, rows));
+      expect(lines).toHaveLength(rows);
       expect(cursor.row).toBeLessThan(lines.length);
     }
+  });
+
+  it('each screen has its own picked lines, also in browse', async () => {
+    const d = new Driver();
+    writeFileSync(join(d.dir, 'a.txt'), 'one\ntwo\nthree\n');
+    writeFileSync(join(d.dir, 'b.txt'), 'four\nfive\n');
+    await d.app.openFile('a.txt');
+    await d.send(click(3, 1), `${PICK.line}2`);
+    expect(await d.enter()).toContain('2 LINES PICKED');
+    await d.send(d.f(2));
+    await d.app.openFile('b.txt', { browse: true });
+    await d.enter('cut');
+    expect(d.clip).toBe('four\nfive');
+    await d.send(click(4, 1), PICK.line);
+    expect(await d.enter()).toContain('1 LINE PICKED');
+    await d.send(d.key('Home'));
+    await d.enter('cut');
+    expect(d.clip).toBe('five');
+    await d.send(d.f(9), d.key('Home'));
+    await d.enter('cut');
+    expect(d.clip).toBe('one\ntwo');
   });
 
   it('=X closes only its own screen; the last one ends the application', async () => {
@@ -525,5 +545,158 @@ describe.skipIf(process.platform === 'win32')('terminal in option 6', () => {
     const row = d.text.split('\n').indexOf('some words');
     await d.send(click(row, 5), { type: 'mouse', action: 'drag', at: { row, col: 9 } });
     expect(d.app.selectedText()).toBe('words');
+  });
+});
+
+describe('files of the command line', () => {
+  /** An application that has not shown anything yet, as after `ispf file`. */
+  function fresh(rows: number, cols = 80): Driver {
+    const d = new Driver();
+    for (const name of ['a', 'b']) writeFileSync(join(d.dir, `${name}.txt`), Array.from({ length: 60 }, (_, i) => `${name} line ${i + 1}\n`).join(''));
+    const { onChange, onExit } = { onChange: () => undefined, onExit: () => void (d.exited = true) };
+    d.app = new App({ state: d.state, cwd: d.dir, helper, terminal: 'TEST', clipboard: { read: async () => '', write: async () => undefined }, onChange, onExit });
+    d.app.resize(rows, cols);
+    return d;
+  }
+  /** The screen rows with a highlight over the whole width of the text. */
+  const marked = (d: Driver): string[] => d.app.render().lines.flatMap((runs) => {
+    const bright = runs.filter((r) => r.reverse).map((r) => r.text).join('');
+    return bright.length > 20 ? [bright.trim()] : [];
+  });
+
+  it('shows the line of +LINE as the tenth one and highlights it until Enter', async () => {
+    const d = fresh(40);
+    await d.app.openFile('a.txt', { line: 23, col: 3 });
+    // Title and command line are above the first line.
+    expect(d.text.split('\n')[2 + 9]).toContain('000023 a line 23');
+    expect(d.app.render().cursor).toEqual({ row: 11, col: 10 });
+    expect(marked(d)).toEqual(['a line 23']);
+    await d.send(d.f(8));
+    await d.send(d.f(7));
+    expect(marked(d)).toEqual(['a line 23']);
+    await d.enter();
+    expect(marked(d)).toEqual([]);
+  });
+
+  it('ends the highlight when the line is changed', async () => {
+    const d = fresh(24);
+    await d.app.openFile('a.txt', { line: 23 });
+    await d.send('x');
+    expect(d.text).toContain('000023 xa line 23');
+    expect(marked(d)).toEqual([]);
+  });
+
+  it('keeps the place of the line while the window gets its size, and works near the ends of a file', async () => {
+    const d = fresh(24);
+    await d.app.openFile('a.txt', { line: 23 });
+    d.app.resize(50, 60);
+    expect(d.text.split('\n')[11]).toContain('a line 23');
+    d.app.resize(12, 40);
+    expect(d.text.split('\n')[2 + 4]).toContain('a line 23');
+    const top = fresh(24);
+    await top.app.openFile('a.txt', { line: 3 });
+    expect(top.text).toContain('TOP OF DATA');
+    expect(marked(top)).toEqual(['a line 3']);
+    const end = fresh(24);
+    await end.app.openFile('a.txt', { line: 99 });
+    expect(end.text).toContain('NO LINE 99');
+    expect(marked(end)).toEqual(['a line 60']);
+  });
+
+  it('opens two files one above the other, with the line in the middle at any height', async () => {
+    const d = fresh(24);
+    await d.app.openTwo({ name: 'a.txt', options: { line: 23 } }, { name: 'b.txt', options: { line: 40 } });
+    for (const rows of [24, 41, 12, 100]) {
+      d.app.resize(rows, 80);
+      const lines = d.text.split('\n');
+      expect(lines).toHaveLength(rows);
+      expect(lines.findIndex((l) => l.startsWith('. . .'))).toBe(Math.floor((rows - 1) / 2));
+      expect(marked(d)).toEqual(['a line 23', 'b line 40']);
+    }
+    expect(d.app.currentFile?.path).toBe(join(d.dir, 'a.txt'));
+    await d.send(d.f(9));
+    expect(d.app.currentFile?.path).toBe(join(d.dir, 'b.txt'));
+    await d.send(d.f(3));
+    expect([d.exited, d.text.includes('. . .'), d.app.currentFile?.path]).toEqual([false, false, join(d.dir, 'a.txt')]);
+    await d.send(d.f(3));
+    expect(d.exited).toBe(true);
+  });
+
+  it('opens a new second file, and refuses to edit the same file twice', async () => {
+    const d = fresh(30);
+    await d.app.openTwo({ name: 'a.txt' }, { name: 'new.txt' });
+    expect(d.app.openFiles.map((f) => f.slice(d.dir.length + 1))).toEqual(['a.txt', 'new.txt']);
+    const same = fresh(30);
+    await same.app.openTwo({ name: 'a.txt' }, { name: 'a.txt' });
+    expect(same.app.openFiles).toHaveLength(1);
+    expect(same.text).toContain('a line 1');
+  });
+
+  it('shows the line with HEX ON, when it is excluded, and with a column after its end', async () => {
+    for (const rows of [4, 7, 24, 50]) {
+      const d = fresh(rows);
+      d.state.saveProfile({ ...d.state.loadProfile('TXT'), hex: true });
+      await d.app.openFile('a.txt', { line: 23, col: 5000 });
+      const { cursor, lines } = d.app.render();
+      expect(lines[cursor.row]?.map((r) => r.text).join('')).toContain('000023 a line 23');
+      expect(marked(d)).toEqual(['a line 23']);
+      expect(cursor.col).toBe(8 + 'a line 23'.length);
+    }
+    const d = fresh(24);
+    await d.app.openFile('a.txt');
+    await d.enter('exclude all');
+    d.app.goTo(23);
+    expect(marked(d)).toEqual(['a line 23']);
+    expect(d.text.match(/NOT DISPLAYED/g)).toHaveLength(2);
+  });
+
+  it('keeps each file on its own screen when an initial macro splits or swaps', async () => {
+    for (const command of ['SWAP', 'SPLIT', 'START']) {
+      const d = fresh(30);
+      writeFileSync(join(d.dir, 'MIX.rexx'), `/* REXX */\naddress isredit 'MACRO'\naddress isredit 'BUILTIN ${command}'\naddress isredit '${command}'\nexit 0\n`);
+      d.state.settings.macroFolders = [d.dir];
+      d.state.saveProfile({ ...d.state.loadProfile('TXT'), imacro: 'MIX' });
+      await d.app.openTwo({ name: 'a.txt' }, { name: 'b.txt' });
+      await d.settle();
+      expect(d.app.currentFile?.path).toBe(join(d.dir, 'a.txt'));
+      await d.send(d.f(9));
+      expect(d.app.currentFile?.path).toBe(join(d.dir, 'b.txt'));
+    }
+  });
+
+  it('shows the place that UNDO goes back to', async () => {
+    const d = fresh(24);
+    await d.app.openFile('a.txt', { line: 3 });
+    await d.send('x');
+    await d.send(d.f(8), d.f(8));
+    expect(d.text).not.toContain('xa line 3');
+    d.app.handle({ type: 'edit', action: 'undo' });
+    await d.settle();
+    const { cursor, lines } = d.app.render();
+    expect(lines[cursor.row]?.map((r) => r.text).join('')).toContain('000003 a line 3');
+  });
+
+  it('keeps the line with the cursor in view when HEX or COLS takes rows', async () => {
+    for (const command of ['hex on', 'cols']) {
+      const d = fresh(24);
+      await d.app.openFile('a.txt');
+      await d.send({ type: 'mouse', action: 'down', at: { row: 1, col: 14 } }, command);
+      // The last row of the window, then Enter. The cursor stays on this line.
+      const clicked = d.text.split('\n')[23]?.slice(0, 18);
+      await d.send({ type: 'mouse', action: 'down', at: { row: 23, col: 12 } }, d.key('Enter'));
+      const { cursor, lines } = d.app.render();
+      const line = lines[cursor.row]?.map((r) => r.text).join('') ?? '';
+      expect(line.slice(0, 18).trimEnd(), command).toBe(clicked?.trimEnd());
+      await d.send('#');
+      expect(d.text.split('\n')[cursor.row], command).toContain('#');
+    }
+  });
+
+  it('leaves the cursor at a line that was just hidden', async () => {
+    const d = fresh(24);
+    await d.app.openFile('a.txt');
+    await d.send(click(10, 1), 'xx', click(12, 1), 'xx', d.key('Enter'));
+    const { cursor, lines } = d.app.render();
+    expect(lines[cursor.row]?.map((r) => r.text).join('')).toContain('3 LINE(S) NOT DISPLAYED');
   });
 });

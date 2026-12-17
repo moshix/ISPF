@@ -2,7 +2,7 @@ import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import type { EditSession } from '@ispf/core';
+import { PICK, type EditSession } from '@ispf/core';
 import { MacroRunner, ProgramEngine, ReginaEngine, createEngine, findRegina } from '@ispf/macro';
 import { cmd, lc, open, texts } from '../core/helpers.ts';
 
@@ -43,6 +43,51 @@ NEW = reverse(L) "it's"
     expect(texts(s)).toEqual(['one', 'two']);
   });
 
+  it('works on the whole file unless it asks for the picked lines', async () => {
+    const { s, said } = setup(['c', 'b', 'a'], `${M}
+"SEEK ALL P'=' ${PICK.operand}"
+'(N) = SEEK_COUNTS'; say N
+'SORT'`);
+    lc(s, 1, `${PICK.line}2`);
+    await cmd(s, 't');
+    expect(said).toEqual(['00000002']);
+    expect(texts(s)).toEqual(['a', 'b', 'c']);
+    expect(s.picked.lines().map((l) => l.text)).toEqual(['b', 'c']);
+  });
+
+  it('FIND, SEEK and EXCLUDE take CAPS, NOCAPS and FUZZY, with return codes and counts', async () => {
+    const { s, said } = setup(['customer custommer', 'x', 'Custmer', 'CUSTOMER_ID'], `${M}
+'SEEK custmer FUZZY ALL'; Z = rc; '(H,L) = SEEK_COUNTS'; say Z H L
+'FIND elephant FUZZY ALL'; Z = rc; '(H,L) = FIND_COUNTS'; say Z H L
+'FIND Custmer CAPS FIRST'; Z = rc; '(R,C) = CURSOR'; say Z R C
+"FIND C'customer' NOCAPS ALL"; Z = rc; '(H,L) = FIND_COUNTS'; say Z H L
+'FIND Customer CAPS ALL'; say rc
+'EXCLUDE custmer FUZZY ALL'; Z = rc; '(H,L) = EXCLUDE_COUNTS'; say Z H L
+'FIND custmer FUZZY FIRST'; 'RFIND'; '(R,C) = CURSOR'; '(S) = USER_STATE'; 'USER_STATE = (S)'
+'RFIND'; '(R2) = LINENUM .ZCSR'; say R C R2
+'CHANGE custmer y FUZZY ALL'; say 'not reached'`);
+    await cmd(s, 't');
+    expect(said).toEqual(['0 00000004 00000003', '4 00000000 00000000', '0 000003 001', '0 00000002 00000002', '4', '0 00000004 00000003', '000001 010 000003']);
+    expect(s.message?.long).toMatch(/CHANGE does not take FUZZY/);
+    expect(texts(s)).toEqual(['customer custommer', 'x', 'Custmer', 'CUSTOMER_ID']);
+  });
+
+  it('picks the same lines whether or not it looks at them in between', async () => {
+    for (const look of ['', `"SEEK 'a' ${PICK.operand}"`]) {
+      const { s } = setup(['a', 'b', 'c'], `${M}
+'LINE_AFTER 2 = NEW'
+${look}
+'DELETE 2 2'
+'RESET'`);
+      lc(s, 1, PICK.line);
+      lc(s, 3, PICK.line);
+      await cmd(s, '');
+      await cmd(s, 't');
+      expect(texts(s)).toEqual(['a', 'NEW', 'c']);
+      expect(s.picked.lines().map((l) => l.text)).toEqual(['a', 'c']);
+    }
+  });
+
   it('cuts no character at a record length, in a note or in a template', async () => {
     const wide = `${'x'.repeat(71)}😀`;
     const { s } = setup(['one', '日😀b'], `${M}
@@ -54,6 +99,12 @@ NEW = reverse(L) "it's"
     expect(texts(s).join('').isWellFormed()).toBe(true);
     expect(texts(s)[0]).toBe('a Zb');
     expect(s.store.lines.find((l) => l.kind === 'note')?.text).toBe('x'.repeat(71));
+  });
+
+  it('sets and reads SHOWBLOCKS', async () => {
+    const { s, said } = setup(['one'], `${M}'SHOWBLOCKS = ON'; '(A) = SHOWBLOCKS'; 'SHOWBLOCKS OFF'; '(B) = SHOWBLOCKS'; say A B`);
+    await cmd(s, 't');
+    expect(said).toEqual(['ON OFF']);
   });
 
   it('finds, changes and counts', async () => {
@@ -156,6 +207,18 @@ address ISPEXEC "SETMSG MSG(ISRZ001)"`);
   });
 
   // Defects found in the senior review.
+  it('runs typed line commands before a NOPROCESS macro moves the text', async () => {
+    for (const [change, lines] of [['TFLOW 1 40', ['a PICK c d']], ['TSPLIT 1 1', ['a', '', 'PICK', 'c', 'd']], ['INSERT 1 1', ['a', '', 'PICK', 'c', 'd']], ['SHIFT ) 1 2', ['  a', 'PICK', 'c', 'd']]] as const) {
+      const { s } = setup(['a', 'PICK', 'c', 'd'], `/* REXX */\naddress ISREDIT\n'MACRO NOPROCESS'\n'${change}'`);
+      lc(s, 2, PICK.line);
+      await cmd(s, 't');
+      expect(texts(s).map((t) => t.trimEnd()), change).toEqual(expect.arrayContaining(lines.filter(Boolean)));
+      // Not the line that took its place.
+      expect(s.picked.lines().map((l) => l.text).join(), change).toContain('PICK');
+      expect(s.picked.count, change).toBe(1);
+    }
+  });
+
   it('gives typed built-in line commands to a NOPROCESS macro first', async () => {
     const { s, said } = setup(['a', 'b', 'c'], `/* REXX */
 address ISREDIT

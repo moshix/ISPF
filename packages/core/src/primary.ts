@@ -1,9 +1,12 @@
+import { hasBlocks } from './blocks.ts';
+import { FuzzyMatcher, fuzzyMatcher } from './fuzzy.ts';
 import { destinationIndex } from './linecmd.ts';
 import { hiliteLanguage } from './hilite.ts';
+import { PICK, type MovedText } from './picked.ts';
 import { profileLines } from './profile.ts';
 import {
   CommandError, compile, nextHit, previousHit, replaceHit, replacement,
-  type Columns, type Context, type Direction, type Hit, type SearchString, type StringType,
+  type Columns, type Context, type Direction, type Hit, type LetterCase, type SearchString, type StringType,
 } from './search.ts';
 import type { EditSession, FindState } from './session.ts';
 import { splitAtBounds } from './text.ts';
@@ -62,6 +65,8 @@ export function splitCommands(text: string, delimiter: string): string[] {
     } else if (ch === "'" || ch === '"') {
       if (/(^|[\s,]|[\s,][CTXPR]|[\s,]RC)$/i.test(current) && text.indexOf(ch, i + 1) > 0) quote = ch;
     } else if (ch === delimiter) {
+      // A question to the AI is free text. Its second part must never run as a command.
+      if (/^\s*AI\s+\S/i.test(current)) return [...out, text.slice(i - current.length)].map((c) => c.trim()).filter(Boolean);
       out.push(current);
       current = '';
       continue;
@@ -84,7 +89,7 @@ const CONTEXTS: Readonly<Record<string, Context>> = {
 };
 const LATER = new Set(['COMPARE', 'HIDE', 'MOVE', 'NUMBER', 'RENUM', 'UNNUMBER', 'SUBMIT', 'EDIT', 'VIEW', 'BROWSE', 'MODEL', 'NOTES', 'EDITSET']);
 /** Commands that the application handles through the host. */
-const APPLICATION = new Set(['RETURN', 'THEME', 'KEYS', 'RECOVER', 'SPLIT', 'SWAP', 'START']);
+const APPLICATION = new Set(['RETURN', 'THEME', 'KEYS', 'RECOVER', 'SPLIT', 'SWAP', 'START', 'AI']);
 const IGNORED = new Set(['PACK', 'LEVEL', 'VERSION', 'STATS', 'AUTOLIST', 'AUTONUM', 'NOTE', 'SETUNDO', 'NONUMBER', 'SOURCE', 'LF']);
 
 type Handler = (s: EditSession, args: string, tokens: readonly Token[]) => Promise<number> | number;
@@ -96,7 +101,9 @@ export async function executePrimary(s: EditSession, command: string, builtinOnl
   let verb = (m[1] ?? '').toUpperCase();
   const args = (m[2] ?? '').trimEnd();
   if (verb === 'BUILTIN') return executePrimary(s, args, true);
-  const outside = await s.host.command?.(s, verb, args);
+  // Unlike the other commands of the application, AI sends data away: DEFINE can turn it off or put a macro in its place.
+  const own = verb === 'AI' && !builtinOnly && s.definitions.get(verb)?.length;
+  const outside = own ? undefined : await s.host.command?.(s, verb, args);
   if (outside !== undefined) return outside;
   let macroOnly = verb.startsWith('%');
   if (macroOnly) verb = verb.slice(1);
@@ -185,7 +192,35 @@ export function rangeOf(s: EditSession, labels: readonly string[], single = fals
   return a <= b ? [a, b] : [b, a];
 }
 
+/**
+ * Checks the operand that limits a command to the picked lines. The limit is never dropped
+ * silently: without picked lines, or together with another range, the command is refused.
+ */
+function needPicked(s: EditSession, otherRange = false): void {
+  if (otherRange) throw new CommandError('Conflicting operands', `Use labels or ${PICK.operand}, not both`);
+  if (!s.picked.any) throw new CommandError('No lines picked', `Pick lines with the line command ${PICK.line}, or a block with ${PICK.block}, and press Enter`);
+}
+
 // ---------------------------------------------------- find, change, exclude
+
+/**
+ * Operands that say how a string is compared. Without another string, the first one is itself the
+ * string: `FIND fuzzy` finds the word, and `FIND caps 1 5` finds it in these columns. CHANGE needs quotes, because a forgotten string would change text.
+ */
+const COMPARISONS = new Set(['CAPS', 'NOCAPS', 'FUZZY']);
+
+function comparison(words: readonly string[], from: SearchString, verb: FindState['verb']): { letterCase?: LetterCase; fuzzy?: boolean } {
+  const caps = words.includes('CAPS');
+  const noCaps = words.includes('NOCAPS');
+  if (caps && noCaps) throw new CommandError('Conflicting operands', 'CAPS finds the exact capital and small letters, and NOCAPS ignores them. Use one of them');
+  const fuzzy = words.includes('FUZZY');
+  if (fuzzy) {
+    if (verb === 'CHANGE') throw new CommandError('FUZZY not allowed', 'CHANGE does not take FUZZY: it could replace text that you did not mean. Find similar text with FIND, then change the exact string');
+    if (!['plain', 'T', 'C'].includes(from.type)) throw new CommandError('Conflicting operands', `FUZZY looks for ordinary text, not for ${from.type === 'P' ? 'a picture' : from.type === 'X' ? 'a hex string' : 'a regular expression'}`);
+    if (from.text && !new FuzzyMatcher(from.text).usable) throw new CommandError('Invalid string', 'FUZZY needs a string with more than blanks and separators');
+  }
+  return { ...(caps || noCaps ? { letterCase: caps ? 'CAPS' : 'NOCAPS' } : {}), ...(fuzzy ? { fuzzy } : {}) };
+}
 
 export function parseFind(s: EditSession, tokens: readonly Token[], verb: FindState['verb']): FindState {
   const strings: SearchString[] = [];
@@ -195,45 +230,69 @@ export function parseFind(s: EditSession, tokens: readonly Token[], verb: FindSt
   let dir: Direction = 'NEXT';
   let context: Context = 'CHARS';
   let excluded: 'X' | 'NX' | undefined;
+  let picked = false;
+  const how: Token[] = [];
   for (const t of tokens) {
     const up = t.text.toUpperCase();
     const ctx = CONTEXTS[up];
+    // FIND caps 1 5: the keyword is the string, and the numbers are its columns.
+    const named = strings.length >= wanted || (verb !== 'CHANGE' && !strings.length && how.length > 0);
     if (t.quoted) strings.push(t);
     else if (DIRECTIONS.has(up)) dir = up as Direction;
     else if (ctx) context = ctx;
+    else if (up === PICK.operand) picked = true;
+    else if (COMPARISONS.has(up)) how.push(t);
     else if ((up === 'X' || up === 'EX' || up === 'NX') && verb !== 'EXCLUDE') excluded = up === 'NX' ? 'NX' : 'X';
     else if (/^\.[A-Z]+$/.test(up)) labels.push(up);
     else if (up === '*') {
       const previous = strings.length === 0 ? s.find?.from : s.find?.to;
       if (!previous) throw new CommandError('No previous string', 'An asterisk reuses the previous string, and there is none');
       strings.push(previous);
-    } else if (/^\d+$/.test(up) && strings.length >= wanted) numbers.push(Number(up));
+    } else if (/^\d+$/.test(up) && named) numbers.push(Number(up));
     else strings.push(t);
   }
   if (strings.length > wanted) throw new CommandError('Too many operands', 'Put quotes around a string that contains blanks or a keyword');
-  const from = strings[0];
-  if (!from) throw new CommandError('Enter a string', `${verb} needs a string to look for`);
+  const from = strings[0] ?? (verb === 'CHANGE' ? undefined : how.shift());
+  if (!from) throw new CommandError('Enter a string', picked ? `${PICK.operand} is no string to look for without quotes${verb === 'EXCLUDE' ? `. EXCLUDE ALL ${PICK.operand} hides all picked lines` : ''}` : `${verb} needs a string to look for`);
   const to = strings[1];
+  if (verb === 'CHANGE' && !to && how[0]) throw new CommandError('Enter a change string', `CHANGE needs two strings. ${how[0].text.toUpperCase()} is an operand here; put it in quotes to use the word`);
   if (verb === 'CHANGE' && !to) throw new CommandError('Enter a change string', 'CHANGE needs two strings');
   if (numbers.length > 2 || numbers[0] === 0 || (numbers[1] !== undefined && numbers[1] < numbers[0]!)) throw new CommandError('Invalid columns', 'Give one start column, or a first and last column');
   if (labels.length === 1) throw new CommandError('Put in two labels', 'A range needs two labels; repeat the label for one line');
+  if (picked) needPicked(s, labels.length > 0);
   const columns: Columns | undefined = numbers.length
     ? { start: numbers[0]! - 1, end: numbers[1] ?? Infinity, exact: numbers.length === 1 }
     : undefined;
   return {
-    from, verb, dir, context,
-    ...(to ? { to } : {}), ...(columns ? { columns } : {}), ...(excluded ? { excluded } : {}),
+    from, verb, dir, context, ...comparison(how.map((t) => t.text.toUpperCase()), from, verb),
+    ...(to ? { to } : {}), ...(columns ? { columns } : {}), ...(excluded ? { excluded } : {}), ...(picked ? { picked } : {}),
     ...(labels.length === 2 ? { range: [labels[0]!, labels[1]!] as const } : {}),
   };
 }
 
-let lastCompiled: { f: FindState; re: RegExp } | undefined;
-function compiledFind(this: EditSession, f: FindState): { re: RegExp; cols: Columns } {
-  if (lastCompiled?.f !== f) lastCompiled = { f, re: compile(f.from, f.context) };
+let lastCompiled: { f: FindState; re: RegExp | FuzzyMatcher } | undefined;
+function compiledFind(this: EditSession, f: FindState): { re: RegExp | FuzzyMatcher; cols: Columns } {
+  if (lastCompiled?.f !== f) {
+    // As in other searches, C'..' asks for the exact letters unless an operand says something else.
+    const exact = (f.letterCase ?? (f.from.type === 'C' ? 'CAPS' : 'NOCAPS')) === 'CAPS';
+    lastCompiled = { f, re: f.fuzzy && f.from.text ? fuzzyMatcher(f.from.text, f.context, exact) : compile(f.from, f.context, f.letterCase) };
+  }
   return { re: lastCompiled.re, cols: f.columns ?? { start: this.bounds.left, end: this.bounds.right, exact: false } };
 }
 
-const describe = (f: FindState): string => `${f.context} '${f.from.text}'`;
+const describe = (f: FindState): string => `${f.fuzzy ? 'similar to' : f.context} '${f.from.text}'${f.letterCase ? ` ${f.letterCase}` : ''}`;
+/** A short message that says first when only picked lines were looked at; its end may be cut off. */
+const scoped = (f: FindState, short: string): string => (f.picked ? `Picked: ${short}` : short);
+
+/** Says what FUZZY found, as it is not the string that was typed. `found` has the different texts. */
+function similarMessage(s: EditSession, f: FindState, hits: number, lines: number, found: ReadonlySet<string>): void {
+  const [first = '', ...others] = [...found].map((text) => `'${text}'`);
+  const done = f.verb === 'EXCLUDE' ? 'excluded' : 'found';
+  const where = `${f.context === 'CHARS' ? '' : ` (${f.context})`}${f.picked ? ' in the picked lines' : ''}`;
+  if (hits === 1) { s.setMessage(scoped(f, `${f.verb === 'EXCLUDE' ? 'Excluded' : 'Found'} ${first}`), `${first} is ${describe(f)}${where}`); return; }
+  const more = others.length > 4 ? ` and ${others.length - 4} more` : '';
+  s.setMessage(scoped(f, `${hits} ${describe(f)}`), `${hits} ${describe(f)}${where} ${done} on ${lines} lines: ${[first, ...others.slice(0, 4)].join(', ')}${more}`);
+}
 
 /** Finds the next place from the cursor, or undefined at the end of the data. */
 function locateHit(s: EditSession, f: FindState, fromEdge: boolean): { index: number; hit: Hit } | undefined {
@@ -241,7 +300,7 @@ function locateHit(s: EditSession, f: FindState, fromEdge: boolean): { index: nu
   const [a, b] = rangeOf(s, f.range ?? []);
   const { store } = s;
   const usable = (l: EditLine | undefined): l is EditLine =>
-    l?.kind === 'data' && (f.excluded === undefined || (f.excluded === 'X') === !!l.excluded) && !(f.verb === 'EXCLUDE' && l.excluded);
+    l?.kind === 'data' && (!f.picked || s.picked.has(l.id)) && (f.excluded === undefined || (f.excluded === 'X') === !!l.excluded) && !(f.verb === 'EXCLUDE' && l.excluded);
   const at = s.cursorIndex();
   const inText = s.cursor.zone === 'text' && at >= 0;
   const backward = f.dir === 'PREV' || f.dir === 'LAST';
@@ -287,6 +346,8 @@ function changeAt(s: EditSession, f: FindState, index: number, hit: Hit): number
 }
 
 export function runFind(s: EditSession, f: FindState, repeat = false): number {
+  // Also for a repeat: the lines may have been deleted or reset since.
+  if (f.picked) needPicked(s);
   const { re, cols } = s.compiled(f);
   if (f.verb !== 'SEEK') {
     s.find = f;
@@ -301,7 +362,8 @@ export function runFind(s: EditSession, f: FindState, repeat = false): number {
   const verbed = f.verb === 'CHANGE' ? 'changed' : f.verb === 'EXCLUDE' ? 'excluded' : 'found';
   const none = (): number => {
     setCounts(0, 0);
-    s.setMessage(`No ${describe(f)} found`, `${describe(f)} was not found in the lines and columns searched`, 'warning');
+    if (f.fuzzy) s.setMessage(scoped(f, `Nothing ${describe(f)}`), `Nothing ${describe(f)} was found in the ${f.picked ? 'picked ' : ''}lines and columns searched`, 'warning');
+    else s.setMessage(scoped(f, `No ${describe(f)} found`), `${describe(f)} was not found in the ${f.picked ? 'picked ' : ''}lines and columns searched`, 'warning');
     return 4;
   };
 
@@ -311,14 +373,17 @@ export function runFind(s: EditSession, f: FindState, repeat = false): number {
     let lines = 0;
     let errors = 0;
     let first: [number, number] | undefined;
+    const similar = new Set<string>();
     for (let i = a; i <= b; i++) {
       const line = s.store.at(i);
       if (line?.kind !== 'data') continue;
+      if (f.picked && !s.picked.has(line.id)) continue;
       if (f.excluded && (f.excluded === 'X') !== !!line.excluded) continue;
       let found = 0;
       let text = line.text;
       for (let h = nextHit(re, text, 0, cols); h; ) {
         first ??= [i, h.start];
+        if (f.fuzzy) similar.add(text.slice(h.start, h.end));
         if (f.verb === 'CHANGE') {
           const end = changeAt(s, f, i, h);
           if (end === undefined) { errors++; h = nextHit(re, text, h.end, cols); continue; }
@@ -340,8 +405,9 @@ export function runFind(s: EditSession, f: FindState, repeat = false): number {
     setCounts(hits, lines, errors);
     if (first && f.verb !== 'EXCLUDE') s.show(first[0], first[1]);
     s.lastWasChange = false;
-    if (errors) s.setMessage(`Error - ${describe(f)}`, `${hits} changed; ${errors} did not fit and are marked ==ERR>`, 'error');
-    else s.setMessage(`${hits} ${describe(f)}`, `${describe(f)} was ${verbed} ${hits} times on ${lines} lines`);
+    if (errors) s.setMessage(scoped(f, `Error - ${describe(f)}`), `${hits} changed; ${errors} did not fit and are marked ==ERR>`, 'error');
+    else if (f.fuzzy) similarMessage(s, f, hits, lines, similar);
+    else s.setMessage(scoped(f, `${hits} ${describe(f)}`), `${describe(f)} was ${verbed} ${hits} times on ${lines} ${f.picked ? 'picked ' : ''}lines`);
     return errors ? 8 : 0;
   }
 
@@ -357,17 +423,18 @@ export function runFind(s: EditSession, f: FindState, repeat = false): number {
     s.wrapPending = true;
     setCounts(0, 0);
     const edge = search.dir === 'PREV' ? 'Top' : 'Bottom';
-    s.setMessage(`* ${edge} of data reached *`, `Press the repeat key again to continue from the ${edge === 'Top' ? 'bottom' : 'top'}`, 'warning');
+    s.setMessage(`* ${edge} of ${f.picked ? 'picked lines' : 'data reached'} *`, `Press the repeat key again to continue from the ${edge === 'Top' ? 'bottom' : 'top'}`, 'warning');
     return 4;
   }
   const { index, hit } = found;
+  const text = s.store.at(index)?.text.slice(hit.start, hit.end) ?? '';
   s.lastWasChange = f.verb === 'CHANGE';
   if (f.verb === 'CHANGE') {
     const end = changeAt(s, f, index, hit);
     s.show(index, end ?? hit.start);
     setCounts(end === undefined ? 0 : 1, 1, end === undefined ? 1 : 0);
     if (end === undefined) {
-      s.setMessage(`Error - ${describe(f)}`, 'The changed line does not fit and is marked ==ERR>', 'error');
+      s.setMessage(scoped(f, `Error - ${describe(f)}`), 'The changed line does not fit and is marked ==ERR>', 'error');
       return 8;
     }
   } else if (f.verb === 'EXCLUDE') {
@@ -380,7 +447,8 @@ export function runFind(s: EditSession, f: FindState, repeat = false): number {
     s.show(index, hit.start);
     setCounts(1, 1);
   }
-  s.setMessage(`${describe(f)} ${verbed}`);
+  if (f.fuzzy) similarMessage(s, f, 1, 1, new Set([text]));
+  else s.setMessage(scoped(f, `${describe(f)} ${verbed}`), `${describe(f)} ${verbed}${f.picked ? ' in the picked lines' : ''}`);
   return 0;
 }
 
@@ -407,23 +475,49 @@ const toggle = (key: 'caps' | 'hex' | 'nulls' | 'tabs' | 'recovery'): Handler =>
   return 0;
 };
 
-/** Lines named by labels, else by C/CC or M/MM marks. Clears marks that it uses. */
-function takeLines(s: EditSession, tokens: readonly Token[]): { lines: EditLine[]; move: boolean; explicit: boolean } {
+/**
+ * Picked lines stand in for labels and marks that are not given. A macro gets them only with
+ * the operand: it cannot know that the user has picked lines, and means the whole file.
+ */
+const usesPicked = (s: EditSession, words: readonly string[], otherRange: boolean): boolean =>
+  words.includes(PICK.operand) || (!otherRange && !s.macroLevel && s.picked.any);
+
+/** Lines named by labels, else by C/CC or M/MM marks, else the picked ones. Clears marks that it uses. */
+function takeLines(s: EditSession, tokens: readonly Token[]): { lines: EditLine[]; move: boolean; explicit: boolean; picked?: boolean } {
   const words = wordsIn(tokens);
   const labels = labelsIn(tokens);
+  // Before anything is written: without lines, the old text of the file or clipboard would be lost.
+  const some = (lines: EditLine[], of: string): EditLine[] => {
+    if (lines.length) return lines;
+    const what = words.includes('NX') ? 'visible' : words.includes('X') ? 'hidden' : 'data';
+    // A macro can go on after 8. Commands that the user typed behind this one must not run.
+    throw new CommandError('No lines to take', `There are no ${what} lines ${of}. Nothing was written.`, s.macroLevel ? 8 : 12);
+  };
   const filter = (l: EditLine): boolean => l.kind === 'data' && !(words.includes('X') && !l.excluded) && !(words.includes('NX') && !!l.excluded);
+  if (words.includes(PICK.operand)) needPicked(s, labels.length > 0);
+  if (usesPicked(s, words, labels.length > 0 || !!s.marks.source)) {
+    return { lines: some(s.store.lines.filter((l) => s.picked.has(l.id) && filter(l)), 'in the selection'), move: false, explicit: true, picked: true };
+  }
   if (labels.length) {
     const [a, b] = rangeOf(s, labels);
-    return { lines: s.store.lines.slice(a, b + 1).filter(filter), move: false, explicit: true };
+    return { lines: some(s.store.lines.slice(a, b + 1).filter(filter), 'between the labels'), move: false, explicit: true };
   }
   const { source } = s.marks;
   if (source) {
     const set = new Set(source.ids);
+    const lines = some(s.store.lines.filter((l) => set.has(l.id) && filter(l)), 'in the marked lines');
     for (const k of source.keys) s.lineCommands.delete(k);
     s.marks = {};
-    return { lines: s.store.lines.filter((l) => set.has(l.id) && filter(l)), move: source.move, explicit: true };
+    return { lines, move: source.move, explicit: true };
   }
-  return { lines: s.store.lines.filter(filter), move: false, explicit: false };
+  return { lines: some(s.store.lines.filter(filter), 'in the file'), move: false, explicit: false };
+}
+
+/** The clipboard that CUT or PASTE names. In quotes it can have the name of an operand. */
+function clipboardName(tokens: readonly Token[], operands: readonly string[]): string {
+  const names = tokens.filter((t) => t.quoted || (!/^\.[A-Za-z]+$/.test(t.text) && !operands.includes(t.text.toUpperCase())));
+  if (names.length > 1) throw new CommandError('Too many operands', 'Give the name of one clipboard');
+  return names[0]?.text.toUpperCase() || 'DEFAULT';
 }
 
 function removeLines(s: EditSession, lines: readonly EditLine[]): void {
@@ -481,14 +575,22 @@ const scrollBy = (direction: 'UP' | 'DOWN' | 'LEFT' | 'RIGHT'): Handler => (s, a
 };
 
 const createOrReplace = (mode: 'create' | 'replace'): Handler => async (s, _a, tokens) => {
-  const name = tokens.find((t) => t.quoted || !/^\.[A-Za-z]+$/.test(t.text))?.text;
-  if (!name) throw new CommandError('Enter a file name', `${mode.toUpperCase()} needs a member name or a file path`);
-  const others = tokens.filter((t) => t.text !== name);
-  const { lines, move, explicit } = takeLines(s, others);
-  if (!explicit) throw new CommandError('Enter line commands', 'Mark the lines with C, CC, M or MM, or give two labels');
+  const verb = mode.toUpperCase();
+  const operands = tokens.filter((t) => t.quoted || !/^\.[A-Za-z]+$/.test(t.text));
+  const names = operands.filter((t) => t.quoted || !['X', 'NX', PICK.operand].includes(t.text.toUpperCase()));
+  if (names.length > 1) throw new CommandError('Too many operands', `${verb} takes one file name. Put quotes around a name that contains blanks.`);
+  // A member can be called X or NX. PICKED is a common mistake there, and needs quotes as a name.
+  const only = operands.length === 1 && operands[0]?.text.toUpperCase() !== PICK.operand ? operands[0] : undefined;
+  const named = names[0] ?? only;
+  if (!named?.text) throw new CommandError('Enter a file name', operands.length ? `${verb} needs a name. A file that is called ${operands[0]!.text} goes in quotes.` : `${verb} needs a member name or a file path`);
+  const name = named.text;
+  const others = tokens.filter((t) => t !== named);
+  const { lines, move, explicit, picked } = takeLines(s, others);
+  if (!explicit) throw new CommandError('Enter line commands', `Mark the lines with C, CC, M, MM, ${PICK.line} or ${PICK.block}, or give two labels`);
   await s.host.writeText(name, lines.map((l) => l.text), mode, s);
   if (move) { writable(s); removeLines(s, lines); }
-  s.setMessage(`${name} ${mode === 'create' ? 'created' : 'replaced'}`, `${lines.length} lines were written to ${name}`);
+  if (picked) s.setMessage(`${lines.length} picked line(s) written`, `${lines.length} picked lines were written to ${name}`);
+  else s.setMessage(`${name} ${mode === 'create' ? 'created' : 'replaced'}`, `${lines.length} lines were written to ${name}`);
   return 0;
 };
 
@@ -503,15 +605,21 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   SEEK: (s, _a, t) => runFind(s, parseFind(s, t, 'SEEK')),
   CHANGE: (s, _a, t) => { writable(s); return runFind(s, parseFind(s, t, 'CHANGE')); },
   EXCLUDE: (s, _a, t) => {
-    const words = wordsIn(t);
+    const onlyPicked = wordsIn(t).includes(PICK.operand);
+    const words = wordsIn(t).filter((w) => w !== PICK.operand);
     const labels = labelsIn(t);
     // EXCLUDE ALL hides every line without searching.
     if (words.length === 1 && words[0] === 'ALL' && !t.some((x) => x.quoted)) {
+      if (onlyPicked) needPicked(s, labels.length > 0);
       const [a, b] = rangeOf(s, labels);
       let n = 0;
-      for (let i = a; i <= b; i++) if (s.store.at(i)?.kind === 'data') { s.store.update(i, { excluded: true }); n++; }
+      for (let i = a; i <= b; i++) {
+        const l = s.store.at(i);
+        if (l?.kind === 'data' && (!onlyPicked || s.picked.has(l.id))) { s.store.update(i, { excluded: true }); n++; }
+      }
       s.excludeCounts = [n, n];
-      if (!labels.length) { s.top = -1; s.cursor = { zone: 'cmd', id: 0, col: 0 }; s.setMessage(n ? 'All lines excluded' : 'No lines excluded'); }
+      if (onlyPicked) s.setMessage(`${n} picked line(s) excluded`);
+      else if (!labels.length) { s.top = -1; s.cursor = { zone: 'cmd', id: 0, col: 0 }; s.setMessage(n ? 'All lines excluded' : 'No lines excluded'); }
       return 0;
     }
     return runFind(s, parseFind(s, t, 'EXCLUDE'));
@@ -561,10 +669,15 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   },
   RESET: (s, _a, t) => {
     const words = wordsIn(t);
-    const known = ['CHANGE', 'CHG', 'COMMAND', 'COM', 'ERROR', 'ERR', 'EXCLUDED', 'EXCLUDE', 'EX', 'X', 'FIND', 'HIDE', 'LABEL', 'LAB', 'SOURCE', 'SPECIAL', 'SPE', 'ALL'];
+    const known = ['CHANGE', 'CHG', 'COMMAND', 'COM', 'ERROR', 'ERR', 'EXCLUDED', 'EXCLUDE', 'EX', 'X', 'FIND', 'HIDE', 'LABEL', 'LAB', 'SOURCE', 'SPECIAL', 'SPE', 'ALL', PICK.operand];
     const bad = words.find((w) => !known.includes(w));
     if (bad) throw new CommandError('Invalid operand', `${bad} is not a RESET operand`);
     const all = words.includes('ALL');
+    if (words.includes(PICK.operand) && labelsIn(t).length) throw new CommandError('Conflicting operands', `RESET ${PICK.operand} ends the whole selection, so it takes no labels`);
+    // A macro that tidies up with a plain RESET does not know about the selection of the user.
+    if (all || words.includes(PICK.operand) || (!t.length && !s.macroLevel)) s.picked.clear(!s.macroLevel);
+    // The lines stay as they are, so there is nothing to undo.
+    if (words.length && words.every((w) => w === PICK.operand)) { s.setMessage('No lines picked'); return 0; }
     // Without operands, everything except labels is reset.
     const want = (...names: string[]): boolean => all || !words.length || names.some((n) => words.includes(n));
     const [a, b] = rangeOf(s, labelsIn(t));
@@ -592,20 +705,35 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     writable(s);
     const words = wordsIn(t);
     const labels = labelsIn(t);
-    if (words.some((w) => !['ALL', 'X', 'EX', 'NX'].includes(w) && !/^\d+$/.test(w))) throw new CommandError('Invalid operand', 'Use DELETE ALL X, DELETE ALL NX, or two labels');
+    if (words.some((w) => !['ALL', 'X', 'EX', 'NX', PICK.operand].includes(w) && !/^\d+$/.test(w))) throw new CommandError('Invalid operand', `Use DELETE ALL X, DELETE ALL NX, DELETE ${PICK.operand}, or two labels`);
     const hasX = words.includes('X') || words.includes('EX');
     const hasNx = words.includes('NX');
     const numbers = words.filter((w) => /^\d+$/.test(w));
-    if (!labels.length && !numbers.length && (!words.includes('ALL') || (!hasX && !hasNx))) throw new CommandError('Enter X, NX or labels', 'DELETE ALL needs X or NX, so that a whole file is not deleted by mistake');
+    const onlyPicked = words.includes(PICK.operand);
+    if (onlyPicked) needPicked(s, labels.length + numbers.length > 0);
+    if (!onlyPicked && !labels.length && !numbers.length && (!words.includes('ALL') || (!hasX && !hasNx))) throw new CommandError('Enter X, NX or labels', 'DELETE ALL needs X or NX, so that a whole file is not deleted by mistake');
     const [a, b] = numbers.length ? [needLine(s, numbers[0]!), needLine(s, numbers.at(-1)!)] : rangeOf(s, labels, true);
-    const gone = s.store.lines.slice(a, b + 1).filter((l) => l.kind === 'data' && (!hasX || l.excluded) && (!hasNx || !l.excluded));
+    const gone = s.store.lines.slice(a, b + 1).filter((l) => l.kind === 'data' && (!onlyPicked || s.picked.has(l.id)) && (!hasX || l.excluded) && (!hasNx || !l.excluded));
     removeLines(s, gone);
-    s.setMessage(`${gone.length} line(s) deleted`);
+    const hidden = gone.filter((l) => l.excluded).length;
+    s.setMessage(`${gone.length} ${onlyPicked ? 'picked ' : ''}line(s) deleted`, `${gone.length} line(s) deleted${hidden ? `, ${hidden} of them hidden` : ''}`);
     return gone.length ? 0 : 4;
   },
   FLIP: (s, _a, t) => {
-    const [a, b] = rangeOf(s, labelsIn(t), true);
-    for (let i = a; i <= b; i++) { const l = s.store.at(i); if (l?.kind === 'data') s.store.update(i, { excluded: !l.excluded }); }
+    const labels = labelsIn(t);
+    const onlyPicked = wordsIn(t).includes(PICK.operand);
+    if (onlyPicked) needPicked(s, labels.length > 0);
+    const [a, b] = rangeOf(s, labels, true);
+    let shown = 0;
+    let hidden = 0;
+    for (let i = a; i <= b; i++) {
+      const l = s.store.at(i);
+      if (l?.kind !== 'data' || (onlyPicked && !s.picked.has(l.id))) continue;
+      s.store.update(i, { excluded: !l.excluded });
+      if (l.excluded) shown++;
+      else hidden++;
+    }
+    if (onlyPicked) s.setMessage(`${shown + hidden} picked line(s) flipped`, `${hidden} of the picked lines are hidden now, and ${shown} are shown`);
     return 0;
   },
   PROFILE: (s, _a, t) => {
@@ -680,6 +808,14 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     s.saveProfile();
     return 0;
   },
+  SHOWBLOCKS: (s, _a, t) => {
+    const words = wordsIn(t);
+    if (words.length > 1 || (words[0] && !['ON', 'OFF'].includes(words[0]))) throw new CommandError('Invalid operand', 'Use SHOWBLOCKS ON or SHOWBLOCKS OFF, or SHOWBLOCKS alone to change it');
+    s.profile.showBlocks = words.length ? onOff(words, s.profile.showBlocks) : !s.profile.showBlocks;
+    s.saveProfile();
+    if (s.profile.showBlocks && !hasBlocks(s.blockLanguage)) s.setMessage('No blocks here', 'The language of this file is not known. Name it with HI, such as HI PLI', 'warning');
+    return 0;
+  },
   UNDO: (s) => {
     if (!s.undo(true)) { s.setMessage('No more to undo', 'There are no earlier changes in this edit session', 'warning'); return 4; }
     return 0;
@@ -688,21 +824,21 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   CUT: async (s, _a, t) => {
     const words = wordsIn(t);
     if (words.includes('DISPLAY')) { s.setMessage('Clipboards', s.host.clipboardList().join(', ') || 'All clipboards are empty'); s.showLong = true; return 0; }
-    const name = words.find((w) => !['X', 'NX', 'APPEND', 'REPLACE'].includes(w)) ?? 'DEFAULT';
-    const { lines, move } = takeLines(s, t);
+    const name = clipboardName(t, ['X', 'NX', 'APPEND', 'REPLACE', PICK.operand]);
+    const { lines, move, picked } = takeLines(s, t);
     if (move) writable(s);
     const texts = lines.map((l) => l.text);
     const old = words.includes('APPEND') ? (await s.host.clipboardRead(name)) ?? [] : [];
     await s.host.clipboardWrite(name, [...old, ...texts]);
     if (move) removeLines(s, lines);
-    s.setMessage(`${texts.length} line(s) cut`, `${texts.length} lines were ${move ? 'moved' : 'copied'} to clipboard ${name}`);
+    s.setMessage(`${texts.length} ${picked ? 'picked ' : ''}line(s) cut`, `${texts.length} ${picked ? 'picked ' : ''}lines were ${move ? 'moved' : 'copied'} to clipboard ${name}`);
     return 0;
   },
   PASTE: async (s, _a, t) => {
     writable(s);
     const { index, rest } = takeDestination(s, t);
     const words = wordsIn(rest);
-    const name = words.find((w) => !['KEEP', 'DELETE'].includes(w)) ?? 'DEFAULT';
+    const name = clipboardName(rest, ['KEEP', 'DELETE']);
     const texts = await s.host.clipboardRead(name);
     if (!texts?.length) throw new CommandError('Clipboard empty', `Clipboard ${name} has no lines`);
     addTexts(s, index, texts);
@@ -767,7 +903,12 @@ interface SortField { readonly start: number; readonly end: number; readonly ord
 function sort(s: EditSession, tokens: readonly Token[]): number {
   writable(s);
   const words = wordsIn(tokens);
-  const [a, b] = rangeOf(s, labelsIn(tokens));
+  const labels = labelsIn(tokens);
+  if (words.includes(PICK.operand)) needPicked(s, labels.length > 0);
+  const picked = usesPicked(s, words, labels.length > 0);
+  // Sorting each block and sorting across the blocks are both possible, so the user must decide.
+  if (picked && s.picked.hasGaps) throw new CommandError('Picked lines have gaps', `SORT needs one block of lines. Pick one, or enter RESET ${PICK.operand} and use labels.`);
+  const [a, b] = rangeOf(s, labels);
   const xOnly = words.includes('X') || words.includes('EX');
   const nxOnly = words.includes('NX');
   const fields: SortField[] = [];
@@ -783,7 +924,7 @@ function sort(s: EditSession, tokens: readonly Token[]): number {
       if (numbers.length === 2) close(1);
       numbers.push(Number(w));
     } else if (w === 'A' || w === 'D') close(w === 'A' ? 1 : -1);
-    else if (!['X', 'EX', 'NX'].includes(w)) throw new CommandError('Invalid operand', `${w} is not a SORT operand`);
+    else if (!['X', 'EX', 'NX', PICK.operand].includes(w)) throw new CommandError('Invalid operand', `${w} is not a SORT operand`);
   }
   if (numbers.length) close(1);
   if (fields.length > 5) throw new CommandError('Too many sort fields', 'SORT accepts up to 5 fields');
@@ -793,7 +934,7 @@ function sort(s: EditSession, tokens: readonly Token[]): number {
   const slots: number[] = [];
   for (let i = a; i <= b; i++) {
     const l = s.store.at(i);
-    if (l?.kind === 'data' && (!xOnly || l.excluded) && (!nxOnly || !l.excluded)) slots.push(i);
+    if (l?.kind === 'data' && (!picked || s.picked.has(l.id)) && (!xOnly || l.excluded) && (!nxOnly || !l.excluded)) slots.push(i);
   }
   if (!slots.length) return 8;
   const cut = (text: string, f: SortField): string => splitAtBounds(text, { left: f.start, right: f.end })[1].trimEnd();
@@ -807,10 +948,17 @@ function sort(s: EditSession, tokens: readonly Token[]): number {
     }
     return 0;
   });
-  if (sorted.every((x, i) => x === keyed[i])) { s.setMessage('Already sorted'); return 4; }
+  const hidden = slots.filter((i) => s.store.at(i)?.excluded).length;
+  const what = `${slots.length} ${picked ? 'picked ' : ''}lines`;
+  if (sorted.every((x, i) => x === keyed[i])) { s.setMessage(picked ? 'Picked lines already sorted' : 'Already sorted', `${what} were in order already`); return 4; }
   const { left, right } = s.bounds;
   const whole = left === 0 && right === Infinity;
+  // The text moves between the lines then, and the picked lines would have text of others.
+  const some = slots.filter((i) => s.picked.has(s.store.at(i)?.id)).length;
+  const mixes = !whole && some > 0 && some < slots.length;
+  if (mixes && !s.macroLevel) throw new CommandError('Only a part is picked', `With BOUNDS set, SORT moves text between picked lines and others. Enter RESET ${PICK.operand} first, or BOUNDS to sort whole lines.`);
   const all = [...s.store.lines];
+  const moved: MovedText[] = [];
   slots.forEach((slot, i) => {
     const from = sorted[i]!.line;
     if (whole) { all[slot] = from; return; }
@@ -820,10 +968,13 @@ function sort(s: EditSession, tokens: readonly Token[]): number {
     const [, part] = splitAtBounds(from.text, s.bounds);
     const [start, mid, after] = splitAtBounds(here.text, s.bounds);
     const before = start.padEnd(left);
+    moved.push({ line: here, from: [{ id: here.id, text: start + after }, { id: from.id, text: part }] });
     all[slot] = { ...here, text: before + (after ? part.trimEnd().padEnd(start.length + mid.length - before.length) + after : part) };
   });
   s.store.replaceAll(all);
-  s.setMessage(`${slots.length} lines sorted`);
+  // A macro does not know about the selection of the user, so it goes with its text.
+  if (mixes) s.picked.follow(moved);
+  s.setMessage(`${what} sorted`, `${what} were sorted${hidden ? `, ${hidden} of them hidden` : ''}`);
   return 0;
 }
 

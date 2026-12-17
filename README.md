@@ -1,6 +1,6 @@
 # ISPF Editor
 
-Version 0.4
+Version 0.6
 
 An editor for ordinary files on macOS, Linux and Windows that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It runs in a window or in a terminal. It needs no mainframe and no 3270 emulator.
 
@@ -14,8 +14,8 @@ Download the file for your system, or [build it](#build-it-yourself).
 
 | System | File in `bin/` | How to install |
 |---|---|---|
-| macOS, Apple silicon | `ispf-editor-0.4.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
-| macOS, Intel | `ispf-editor-0.4.0-mac-x64.dmg` | The same |
+| macOS, Apple silicon | `ispf-editor-0.6.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
+| macOS, Intel | `ispf-editor-0.6.0-mac-x64.dmg` | The same |
 | Linux, amd64 | `.deb`, `.AppImage` or `.tar.gz` | `sudo apt install ./<file>.deb`, or make the AppImage executable and start it |
 
 There are no Windows packages at the moment.
@@ -26,7 +26,16 @@ To update, quit the running editor first (Cmd+Q on macOS). macOS ends a program 
 
 ### Terminal version
 
-One file named `ispf`, which needs no Node.js on the computer. `./build_cmd.sh` builds it:
+One file named `ispf`, which needs no Node.js on the computer. Download the archive for your system from the [releases](../../releases), unpack it with `tar -xzf <file>` and copy `ispf` to a folder in your `PATH`:
+
+| System | File |
+|---|---|
+| macOS, Apple silicon | `ispf-0.6.0-mac-arm64.tar.gz` |
+| Linux, amd64 | `ispf-0.6.0-linux-amd64.tar.gz` |
+
+If macOS refuses to start the downloaded file, run `xattr -d com.apple.quarantine ispf` once.
+
+Or build it with `./build_cmd.sh`:
 
 | File | System |
 |---|---|
@@ -58,10 +67,27 @@ If Regina is in an unusual place, type the path of its library in option 0.7. Yo
 ```sh
 ispf                        # the primary option menu
 ispf test.jcl               # straight into the editor
+ispf pay.cob +23            # line 23 as the 10th line of the window, highlighted
+ispf pay.cob rate.cob       # two files, one above the other
 ispf 'P53.WORK.JCL(TEST)'   # a member of your library folder
 ispf --window test.jcl      # in a window instead of the terminal
 ispf --help                 # all options
 ```
+
+| Option | What it does |
+|---|---|
+| `file +23` | Opens the file with line 23 as the 10th line of the window, or in the middle of a low window. The line is highlighted until the next Enter |
+| `file +23:8` | The same, with the cursor in column 8 |
+| `-g 23`, `--goto 23:8` | The same for the first file, in another spelling |
+| `file1 file2` | Splits the window in the middle, with `file1` above and `file2` below. Each can have its own line: `ispf pay.cob +23 rate.cob +5` |
+| `-b`, `--browse` | Opens the files read-only |
+| `-w`, `--window` | Opens the desktop window instead, with one file at a time |
+| `--wait` | With `--window`: waits until the file is closed |
+| `--new-window` | With `--window`: always opens another window |
+| `--` | Everything after it is a file name, also `+23` or `-b` |
+| `--help`, `--version` | Shows all options, or the version |
+
+With two files, F9 goes from one to the other. When you leave one, the other gets the whole window.
 
 Or click the **ISPF Editor** icon.
 
@@ -96,6 +122,7 @@ Type in the data area. Commands go on the command line or over the line numbers,
 | `X` `XX`, then `F` `L` `S` | Hide lines, then show some of them again |
 | `(` `)` `<` `>` | Shift text left and right |
 | `UC` `LC` `TF` `TS` | Upper case, lower case, reflow a paragraph, split a line |
+| `P` `P5` `PP` | Pick a line, five lines, or a block between two `PP`, for the commands below. Their line numbers are marked. `RESET` ends it |
 | `COLS` `BOUNDS` `TABS` `MASK` | Show a special line |
 | `.ABC` | Give the line a label |
 
@@ -104,18 +131,26 @@ Type in the data area. Commands go on the command line or over the line numbers,
 | Command | What it does |
 |---|---|
 | `FIND abc` | Find text. F5 repeats it |
+| `FIND Abc CAPS` | Only `Abc`, with exactly these capital and small letters. `NOCAPS` finds any case |
+| `FIND custmer FUZZY` | Similar text, also with typing mistakes: finds `customer` |
 | `CHANGE abc xyz ALL` | Change text. F6 repeats a single change |
 | `EXCLUDE ALL`, then `FIND abc ALL` | Show only the lines that contain `abc` |
 | `LOCATE 120` | Go to a line or label |
 | `SORT 1 8` | Sort by columns |
 | `CUT` `PASTE` `COPY` `CREATE` `REPLACE` | Work with the clipboard and other files |
+| `FIND abc ALL PICKED` | Only in the picked lines. `PICKED` also works with `CHANGE`, `EXCLUDE`, `DELETE` and `FLIP` |
+| `RESET PICKED` | End only the selection of picked lines |
 | `UNDO` `REDO` | Take back a step, or do it again |
 | `SAVE` `END` `CANCEL` | Save, leave, leave without saving. The last two ask first when the file has changes |
 | `HI JCL` | Syntax colors, see below |
 | `PROFILE INSERT OFF` | Typing replaces text instead of inserting it; `PROFILE INSERT ON` changes it back. Kept for this file type |
 | `HEX` `CAPS` `PROFILE` | Hexadecimal, upper case, and all settings of this file type |
 
-FIND and CHANGE also take pictures (`P'###'`), exact case (`C'Abc'`), hexadecimal (`X'0D'`), regular expressions (`R'a+b'`), column ranges and labels. The tutorial, option `T`, has the details.
+Picking lines with `P` changes nothing in the file. All `P` and `PP` entered with one Enter are picked together, also with gaps between them; the next ones replace them. Lines that you add inside a picked block are picked too, but nothing between lines that you picked separately, and no line that UNDO brings back. `CUT`, `CREATE`, `REPLACE` and `SORT` use the picked lines when you give no labels and no `C` or `M` marks. `SORT` needs picked lines without gaps. With `BOUNDS` set, `SORT` refuses to sort picked lines together with others, because it would mix their text. Other commands work on the whole file unless you add `PICKED`. A macro uses the picked lines only with `PICKED`, and a plain `RESET` in a macro leaves your selection alone. A file or clipboard that is really called PICKED goes in quotes: `CREATE 'PICKED'`. `CUT`, `CREATE` and `REPLACE` refuse to write when no line is left, for example `CUT X` without hidden lines.
+
+FIND ignores upper and lower case unless you add `CAPS`, which is the same as `C'Abc'`. `NOCAPS` ignores case for every type of string. Both also work with `CHANGE`, `EXCLUDE` and `SEEK`. `FUZZY` finds text that is similar: with missing, extra, wrong or swapped letters, and in other styles, so `customer_name` also finds `customerName`, `CUSTOMER-NAME` and `customer nmae`. Strings of 1 or 2 letters must be right, 3 to 6 letters may have one mistake, 7 to 11 two, and longer strings three. In strings of 3 or 4 letters the first letter must be right. The message shows what was found. `FUZZY` works with `FIND`, `SEEK` and `EXCLUDE`; `CHANGE` refuses it, because it could replace text that you did not mean. Put the words `CAPS`, `NOCAPS` and `FUZZY` in quotes to search for them.
+
+FIND and CHANGE also take pictures (`P'###'`), exact case (`C'Abc'`), hexadecimal (`X'0D'`), regular expressions (`R'a+b'`), column ranges and labels. The tutorial, option `T`, has the details. Type the number or the name of a topic; Enter goes on to the next page, and `FIND` searches the topic.
 
 ### Several files at once
 
@@ -149,11 +184,30 @@ The editor chooses the language from the file name or the first line. To choose 
 
 The editor remembers the choice for this file type. Lines of more than 10,000 characters have no colors.
 
+### Block lines
+
+`SHOWBLOCKS` draws thin lines beside the text that connect the start of each function or block with its end, such as `DO` with `END`, `{` with `}` or `<ul>` with `</ul>`. A REXX routine is one block from its label to its last `RETURN` or `EXIT`. `IF`, `THEN` and `ELSE` are one block, also without `DO`, and `├` marks `ELSE` and `WHEN`. Enter it again to turn the lines off, or use `SHOWBLOCKS ON` and `SHOWBLOCKS OFF`.
+
+```
+000022│┌    if rc <> 0 then do
+000023││      say 'Cannot read' dsn
+000024││      return rc
+000025││    end
+000026│├    else if member.0 = 0 then
+000027││      say 'Nothing to do'
+000028│├    else do
+000029││      call sort
+000030││      say member.0 'members'
+000031│└    end
+```
+
+It works for all languages of `HILITE`, also with the colors off, and the editor remembers it for this file type. The lines are only on the screen, never in the file. A block without an end has no line. Line numbers in columns 73 to 80 or at the start of the lines do not matter. There is one column for each level of the file, but at most a tenth of the window, so 40 columns show 4 levels, 80 show 8 and 180 show 18; a double line `║` marks where there are deeper blocks. While you type, the text moves sideways only when every block is complete; Enter and scrolling can change the number of columns too.
+
 ### Keys
 
 | Key | What it does |
 |---|---|
-| F1 | Help. After a message it explains the message |
+| F1 | Help for the panel. After a message it first explains the message. In the tutorial it shows the list of topics |
 | F3 | Leave. If the file has changes, type `S` to save them or `D` to drop them; F3 again goes back to editing |
 | F5, F6 | Repeat FIND, repeat CHANGE |
 | F7, F8, F10, F11 | Scroll up, down, left, right |
@@ -170,7 +224,7 @@ Option `6` runs a command of your system and shows its output on the same panel;
 
 ### Screen size and colors
 
-The panels follow the size of the window. For a fixed size such as 24 by 80, change SCREEN SIZE in option 0.1.
+The panels follow the size of the window, from 20 columns and 4 rows up to any size, and also in each part of a split screen. In a narrow window, lists leave out the time first, then shorten the date and then leave out the size, until the longest name fits. A single very long name is cut instead; names and the word FOLDER always stay. Descriptions go below their fields, and labels get shorter. When a panel has more rows than the window, `MORE: +` is in the title and F7 and F8 scroll. F1 shows the full text of a message. For a fixed size such as 24 by 80, change SCREEN SIZE in option 0.1. When the window is smaller than that, the panels use the size of the window.
 
 There are four color themes: `CLASSIC`, `GREEN`, `AMBER` and `LIGHT`. Choose one in option 0.4, or enter `THEME AMBER` on any command line.
 
@@ -179,6 +233,44 @@ There are four color themes: `CLASSIC`, `GREEN`, `AMBER` and `LIGHT`. Choose one
 | ![Classic theme](docs/images/edit.png) | ![Green theme](docs/images/theme-green.png) |
 | **Amber** | **Light** |
 | ![Amber theme](docs/images/theme-amber.png) | ![Light theme](docs/images/theme-light.png) |
+
+### Searching files
+
+Option 3.14 finds text in a folder and the folders in it. You can limit the search to file names (`*.ts, *.js`), leave out files and whole folders (`dist, *.min.js`), leave out lines with another text, and set the days of the last change (`28/June/2026`, `2026/06/28`, or `7D` for 7 days ago) and the size (`500`, `10K`, `1.5M`, `2G`). Separate several names with commas, semicolons or blanks, and put a name with blanks in quotes. Upper and lower case are the same unless EXACT CASE is YES. Without a search string, the matching files are listed. S or E opens a file at the line, B browses it, REFRESH searches again, and Esc stops a search.
+
+Hidden folders, `node_modules`, links to folders, binary files and, unless you set a size, files over 20 MB are not searched. The result says how many were skipped, and also how many could not be read. At most 5000 lines are listed. When nothing is found, F1 shows which filters were active and what was not searched.
+
+### Questions to the AI
+
+`AI` in the editor opens a panel for questions about the file you are editing or browsing. `AI what does this program do?` sends the question at once.
+
+First store your OpenAI API key in option 0.8 (`=0.8`), where you can also choose the model. The editor checks the key with OpenAI at once. A key that OpenAI refuses is not saved; if OpenAI cannot be reached, the key is saved and you are told that it was not checked. Without a stored key the editor uses `OPENAI_API_KEY`, if it is set. The key is kept in `~/.config/ispf/openapi.key`, which only you can read. You can also create that file yourself; it holds the key and nothing else.
+
+**Without picked lines, each question sends the whole text of the file, with unsaved changes, its name and the earlier conversation about it to OpenAI**, which charges your account. Nothing is sent before you enter a question. The editor asks OpenAI not to store the answers (`store: false`); OpenAI can still keep logs for a limited time to detect abuse. Do not use it with secret files.
+
+**To send only a part, pick lines first** with the line command `P`, or `PP` on the first and last line of a block. `AI` then sends only these lines, also hidden ones, and the name of the file, and the panel shows how many. The AI can change only these lines. They stay picked after F5, so you can go on with them. Earlier conversation is shown but not sent, because it can quote other lines. For the whole file leave with F3 and enter `RESET`, then `AI`; that sends the whole conversation again, also the questions about picked lines. The question is sent at once only if the picked lines are exactly as you last saw them. If you, a command, a macro or `UNDO` changed them, or if commands in front of `AI` changed the selection, as in `RESET;AI question`, nothing is sent yet: the question waits in the panel, which lists the picked lines with `*` at each new or changed one. New and changed lines are shown completely. F8 shows more, and Enter sends only after all of them were on the screen. If a macro ended your selection, the panel says that the whole file will be sent, and waits for Enter too. A picked line leaves the selection when a command such as `TF` puts only text of other lines into it.
+
+Ask for a change, for example `AI rename the variable n to count`, and the AI proposes one. The panel shows the lines that go with `-` and the new ones with `+`. Marks in reverse color show what you could not see: a dot is a blank at the end of a line, `»` a tab, and `<U+00A0>` a character that is invisible or looks like another one. A warning appears when a proposal adds such characters where they are not usual.
+
+- **F5** takes the whole proposal into the code and goes back to the editor at the first change. The file is not saved yet, and one `UNDO` takes it all back. If the warning or the new lines were not on the screen yet, F5 first shows them.
+- **F3** or Esc does not accept it. The file stays as it is, and you can go on asking.
+
+These keys work only after the proposal has been on the screen for a moment, so a key meant for something else does not decide. To press the same key again, wait 3 seconds or press another key first, such as F8: a key that is held down does not count. They work like this here even if you gave them other commands in option 0.3. A proposal is taken only if it fits the text exactly; otherwise nothing is changed and the panel tells you why. In a file that is open for browsing the AI cannot change anything. Look at each proposal before you take it: the AI can be wrong.
+
+| In the AI panel | |
+|---|---|
+| F7, F8, Page Up, Page Down | Scroll the conversation or the proposal |
+| Esc or F3 | Cancel while it waits. F3 then goes back to the editor |
+| F12 | Bring back an earlier question |
+| `CLEAR` | Forget the conversation about this file |
+| `COPY` | Copy the last answer, with its proposed text, to the clipboard |
+| `SETTINGS` | Open option 0.8 |
+
+The commands work on the command line and in the question field, and are never sent. After an error your question comes back: press Enter to send it again, or type a new one over it.
+
+Macros cannot use the `AI` command, and `DEFINE AI DISABLED` turns it off for an edit session. Everything after `AI` belongs to the question, also a `;`.
+
+Each file has its own conversation, kept in `~/.config/ispf/context` until you enter `CLEAR`. It holds questions, answers and proposed changes, not the whole file, but these can repeat parts of it. With `ISPF_HOME` set, the key and the conversations are in that folder instead.
 
 ### REXX macros
 
@@ -249,7 +341,7 @@ For development: `npm run check` runs the type check, lint and tests, and `npm r
 
 ### Publish a release
 
-`./release.sh` creates a release on GitHub, with the version of `package.json` and the packages in `bin/`. It needs the [`gh`](https://cli.github.com) command, signed in, and all changes committed and pushed.
+`./release.sh` creates a release on GitHub, with the version of `package.json` the packages in `bin/`, and the terminal version for macOS and Linux amd64 from `dist/`. It needs the [`gh`](https://cli.github.com) command, signed in, and all changes committed and pushed.
 
 ```sh
 ./release.sh --dry-run  # check everything, publish nothing
