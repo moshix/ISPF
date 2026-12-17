@@ -47,6 +47,8 @@ export interface AppPort {
   hasUnsavedChanges(): boolean;
   /** True while a command runs or typed keys wait, so hasUnsavedChanges() may still change. */
   readonly busy: boolean;
+  /** A system command of option 6 is still running; leaving the application would end it. */
+  readonly commandRunning: boolean;
   /** Path and mode of the file on the visible panel; undefined on other panels. */
   readonly currentFile: { readonly path: string; readonly browse: boolean } | undefined;
   /** Files that can be saved from this application, also on panels below the visible one. */

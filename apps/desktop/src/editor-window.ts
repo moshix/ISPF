@@ -6,7 +6,7 @@ import type { InputEvent } from '@ispf/core';
 import { placeIn } from './geometry.ts';
 import { isEngineNotice, isPixels, type EngineCommand, type EngineNotice, type Zoom } from './protocol.ts';
 import { CLOSED, OPENED, type OpenRequest } from './request.ts';
-import { CrashCounter, type Shown } from './shown.ts';
+import { closeQuestion, CrashCounter, type Shown } from './shown.ts';
 
 type Answer = Extract<EngineNotice, { type: 'answer' }>;
 type Stopped = Extract<EngineNotice, { type: 'stopped' }>;
@@ -143,7 +143,7 @@ export class EditorWindow {
     socket.on('close', () => this.waiters.delete(socket));
   }
 
-  /** Asks about unsaved changes when needed. False means the user wants to stay. */
+  /** Asks about unsaved changes and running commands when needed. False means the user wants to stay. */
   requestClose(): Promise<boolean> {
     this.closing ??= this.close().finally(() => { this.closing = undefined; });
     return this.closing;
@@ -246,12 +246,12 @@ export class EditorWindow {
     const answer = await this.ask({ type: 'query', id }, (n): n is Answer => n.type === 'answer' && n.id === id, ANSWER_MS);
     // The process can have ended with an error in the meantime.
     if (this.approved) return true;
-    if (!answer || answer.unsaved || answer.busy) {
+    const question = closeQuestion(answer);
+    if (question) {
       this.focus();
       const { response } = await dialog.showMessageBox(this.window, {
-        type: 'warning', buttons: ['Cancel', 'Close Without Saving'], defaultId: 0, cancelId: 0, noLink: true,
-        message: answer?.unsaved ? 'This window has unsaved changes.' : 'The editor is busy and may have unsaved changes.',
-        detail: 'If RECOVERY is on, the changes are kept and offered again when you next edit the file.',
+        type: 'warning', buttons: ['Cancel', question.button], defaultId: 0, cancelId: 0, noLink: true,
+        message: question.message, detail: question.detail,
       });
       if (response !== 1) return false;
     }

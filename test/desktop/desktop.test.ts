@@ -2,11 +2,12 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { Grid, THEMES } from '@ispf/core';
 import { clampSize, nextSize, placeIn, segments } from '../../apps/desktop/src/geometry.ts';
 import { keyAction, type KeyPress } from '../../apps/desktop/src/keys.ts';
 import { isEngineCommand, isEngineNotice, isFrameMessage, isInputEvent, isPixels } from '../../apps/desktop/src/protocol.ts';
 import { findRequest, requestArgument, type OpenRequest } from '../../apps/desktop/src/request.ts';
-import { CrashCounter, findFile } from '../../apps/desktop/src/shown.ts';
+import { closeQuestion, CrashCounter, findFile } from '../../apps/desktop/src/shown.ts';
 import { namedFile } from '../../packages/cli/src/window.ts';
 
 const press = (key: string, more: Partial<KeyPress> = {}): KeyPress =>
@@ -87,9 +88,11 @@ describe('sizes', () => {
 
   it('separates only characters of unusual width', () => {
     const normal = (ch: string): boolean => ch !== '▯';
-    expect(segments('plain', () => false)).toEqual(['plain']);
-    expect(segments('é│ab▯▯c', normal)).toEqual(['é│ab', '▯', '▯', 'c']);
-    expect(segments('', normal)).toEqual([]);
+    const parts = (text: string, cells?: string[]): unknown[] => segments({ text, ...(cells ? { cells } : {}) }, normal).map((p) => [p.text, p.cols, p.alone]);
+    expect(segments({ text: 'plain' }, () => false)).toEqual([{ text: 'plain', cols: 5, alone: false }]);
+    expect(parts('é│ab▯▯c')).toEqual([['é│ab', 4, false], ['▯', 1, true], ['▯', 1, true], ['c', 1, false]]);
+    expect(parts('')).toEqual([]);
+    expect(parts('a日👨‍👩‍👧be\u0301', ['a', '日', '', '👨‍👩‍👧', '', 'b', 'e\u0301'])).toEqual([['a', 1, false], ['日', 2, true], ['👨‍👩‍👧', 2, true], ['b', 1, false], ['e\u0301', 1, true]]);
   });
 });
 
@@ -103,6 +106,15 @@ describe('open files', () => {
     // The file was closed and the window shows something else now.
     expect(findFile({ open: [] }, '/a', false, same)).toBeUndefined();
     expect(findFile({ current: { path: '/a', browse: true }, open: [] }, '/a', false, same)).toBeUndefined();
+  });
+
+  it('asks before a window with work or a running command closes', () => {
+    const idle = { unsaved: false, busy: false, running: false };
+    expect(closeQuestion(idle)).toBeUndefined();
+    expect(closeQuestion({ ...idle, running: true })).toMatchObject({ message: 'A command is still running in this window.', button: 'End Command and Close' });
+    expect(closeQuestion({ ...idle, unsaved: true })?.detail).not.toContain('command');
+    expect(closeQuestion({ ...idle, unsaved: true, running: true })).toMatchObject({ message: 'This window has unsaved changes.', detail: expect.stringContaining('command is still running') as string });
+    expect(closeQuestion(undefined)?.message).toContain('busy');
   });
 
   it('asks after the third crash within a minute', () => {
@@ -128,10 +140,17 @@ describe('messages', () => {
     for (const bad of [null, [], { type: 'key', key: 'toString' }, { type: 'function', number: 25 }, { type: 'resize', rows: 0, cols: 80 }, { type: 'mouse', action: 'down', at: { row: -1, col: 0 } }, { type: 'wheel', lines: 0.5 }]) expect(isInputEvent(bad)).toBe(false);
     expect(isEngineCommand({ type: 'query' })).toBe(false);
     expect(isEngineCommand({ type: 'init', request, helper: '/h' })).toBe(true);
-    expect(isEngineNotice({ type: 'answer', id: 1, unsaved: false, busy: true })).toBe(true);
+    expect(isEngineNotice({ type: 'answer', id: 1, unsaved: false, busy: true, running: false })).toBe(true);
     expect(isEngineNotice({ type: 'status', title: '', unsaved: false, busy: false, shown: { open: [] } })).toBe(true);
     expect(isEngineNotice({ type: 'status', title: '', unsaved: false, busy: false, shown: { open: [1] } })).toBe(false);
     expect(isFrameMessage({ fixed: false })).toBe(false);
+    const g = new Grid(2, 10);
+    g.put(0, 0, '日本 e\u0301', { fg: 'green' });
+    const frame = g.frame({ row: 0, col: 0 }, 'T');
+    const withCells = (cells: unknown): unknown => ({ fixed: false, theme: THEMES[0], frame: { ...frame, lines: [[{ text: 'x', fg: 'green', cells }]] } });
+    expect(isFrameMessage({ fixed: false, theme: THEMES[0], frame })).toBe(true);
+    expect([['x'], ['日', ''], undefined].map((c) => isFrameMessage(withCells(c)))).toEqual([true, true, true]);
+    expect([['', 'x'], ['日', '', ''], [1], 'x'].map((c) => isFrameMessage(withCells(c)))).toEqual([false, false, false, false]);
     expect([1, 0, -1, 1.5, '5'].map(isPixels)).toEqual([true, false, false, false, false]);
   });
 });

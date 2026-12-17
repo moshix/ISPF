@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -72,9 +72,42 @@ describe('application', () => {
     expect(d.text).toContain("''''''");
     await d.send(d.key('Tab'), d.key('Tab'), d.key('Down'), d.key('Right'), d.key('Right'), d.key('Right'), d.key('Right'), d.key('Right'), d.key('Right'), '//A JOB');
     await d.send(d.f(3));
+    expect(d.text).toContain('CONFIRM LEAVE');
+    await d.enter('s');
     expect(d.text).toContain('EDIT - ENTRY PANEL');
     expect(d.text).toContain('TEST SAVED');
     expect(readFileSync(join(d.dir, 'lib/P53/WORK/JCL/TEST'), 'utf8')).toBe('//A JOB\n');
+  });
+
+  it('shows the size of files and the type of folders in columns of their own', async () => {
+    const d = new Driver();
+    mkdirSync(join(d.dir, 'shown/sub'), { recursive: true });
+    writeFileSync(join(d.dir, 'shown/a.txt'), 'x'.repeat(1234));
+    writeFileSync(join(d.dir, `shown/${'n'.repeat(90)}.txt`), '');
+    utimesSync(join(d.dir, 'shown/a.txt'), new Date(2026, 5, 28, 8, 5), new Date(2026, 5, 28, 8, 5));
+    d.app.start();
+    await d.enter('=3.4');
+    await d.enter(join(d.dir, 'shown'));
+    const line = (text: string): string => d.text.split('\n').find((l) => l.includes(text)) ?? '';
+    const heading = line('CHANGED');
+    const sizeEnd = heading.indexOf('SIZE') + 4;
+    const type = heading.indexOf('TYPE');
+    expect(line(' a.txt').slice(0, sizeEnd)).toMatch(/ 1234$/);
+    expect(line(' a.txt').slice(heading.indexOf('CHANGED'))).toMatch(/^28\/June\/2026 {6}08:05 /);
+    expect(heading.trimEnd().length).toBeLessThan(80);
+    expect(line(' sub ').trimEnd()).toHaveLength(80);
+    expect(line(' a.txt').slice(type).trim()).toBe('');
+    expect(line(' sub ').slice(type).trim()).toBe('FOLDER');
+    expect(line(' sub ').slice(0, type).trim()).toBe('sub');
+    // Long names use the width of the terminal; the columns move only as far as they need.
+    const long = `${'n'.repeat(90)}.txt`;
+    expect(line('nnn')).toMatch(/^ {3}n{32}\+ /);
+    d.app.resize(24, 120);
+    expect(line('nnn')).toMatch(/^ {3}n{72}\+ /);
+    d.app.resize(24, 200);
+    expect(line('nnn')).toContain(`   ${long} `);
+    expect(line('CHANGED').indexOf('CHANGED')).toBe(3 + long.length + 1);
+    expect(line(' a.txt').indexOf('28/June')).toBe(3 + long.length + 1);
   });
 
   it('lists members, browses, renames and deletes with confirmation', async () => {
@@ -107,6 +140,8 @@ describe('application', () => {
     await d.enter('c abc xyz');
     await d.send(d.key('Home'), d.key('Home'));
     await d.enter('=3.4');
+    expect(d.text).toContain('CONFIRM LEAVE');
+    await d.enter('s');
     expect(d.text).toContain('DATA SET LIST UTILITY');
     expect(readFileSync(join(d.dir, 'f.txt'), 'utf8')).toBe('xyz\n');
     await d.enter('=x');
@@ -116,9 +151,9 @@ describe('application', () => {
     expect(d.exited).toBe(true);
   });
 
-  it('refuses options that are not there yet and keeps the menu', async () => {
+  it('refuses options that do not exist and keeps the menu', async () => {
     const d = new Driver();
-    expect(await d.enter('S')).toContain('OPTION NOT AVAILABLE');
+    expect(await d.enter('S')).toContain('INVALID OPTION');
   });
 
   it('changes settings, themes and fixed sizes', async () => {
@@ -239,6 +274,7 @@ describe('application', () => {
     chmodSync(join(d.dir, 'state'), 0o500);
     await d.enter('c abc xyz');
     await d.send(d.f(3));
+    await d.send('s', d.key('Enter'));
     chmodSync(join(d.dir, 'state'), 0o700);
     expect(d.text).toContain('F.TXT SAVED');
     expect(readFileSync(join(d.dir, 'f.txt'), 'utf8')).toBe('xyz\n');

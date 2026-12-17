@@ -1,5 +1,5 @@
 import {
-  CommandError, commandText, destinationIndex, executePrimary, overlay, resolveLine, ruler,
+  CommandError, clusterEnd, clusterStart, commandText, destinationIndex, executePrimary, overlay, resolveLine, ruler,
   type EditLine, type EditSession, type LineKind,
 } from '@ispf/core';
 import type { HostCommand, HostResult } from './engine.ts';
@@ -284,7 +284,7 @@ export class MacroContext {
         const i = this.line(ref);
         const value = await this.data(raw, c);
         const { lrecl } = s.profile;
-        s.store.update(i, { text: lrecl ? value.slice(0, lrecl) : value, kind: 'data', flag: 'CHG' });
+        s.store.update(i, { text: lrecl ? value.slice(0, clusterStart(value, lrecl)) : value, kind: 'data', flag: 'CHG' });
         return lrecl && value.trimEnd().length > lrecl ? 4 : 0;
       }
       case 'LINE_AFTER': case 'LINE_BEFORE': {
@@ -295,7 +295,7 @@ export class MacroContext {
         const i = top ? -1 : this.line(ref);
         const value = await this.data(m ? m[2]! : raw, c);
         // Insert lines that the user has not typed on are not data.
-        s.store.splice(key === 'LINE_AFTER' ? i + 1 : i, 0, [s.store.make(kind === 'data' ? value : value.slice(0, kind === 'info' ? undefined : 72), kind)]);
+        s.store.splice(key === 'LINE_AFTER' ? i + 1 : i, 0, [s.store.make(kind === 'data' ? value : value.slice(0, kind === 'info' ? undefined : clusterStart(value, 72)), kind)]);
         return 0;
       }
       case 'CURSOR': {
@@ -412,7 +412,10 @@ export class MacroContext {
       const col = Number(m[1] ?? (await this.variable(m[2]!, c))) - 1;
       const text = m[5] ? await this.variable(m[5], c) : m[4] ?? m[6] ?? '';
       if (!(col >= 0)) break;
-      out = out.padEnd(col).slice(0, col) + text + out.slice(col + text.length);
+      // A character that the new text covers only in part becomes blanks.
+      const end = col + text.length;
+      const next = clusterEnd(out, end);
+      out = out.slice(0, clusterStart(out, col)).padEnd(col) + text + ' '.repeat(out.length > end ? next - end : 0) + out.slice(next);
     }
     if (at < body.length) throw new CommandError('Invalid template', `Cannot read the template <${body}>`, 20);
     return out;

@@ -1,7 +1,7 @@
 import { Terminal } from '@xterm/headless';
 import fc from 'fast-check';
 import { describe, expect, test } from 'vitest';
-import { Grid, THEMES, resolveStyle, themeById, type Color, type ScreenFrame, type Theme } from '@ispf/core';
+import { Grid, THEMES, codePointWidth, resolveStyle, runCells, themeById, type Color, type ScreenFrame, type Theme } from '@ispf/core';
 import { Renderer, cleanText, detectColor, safeChar, sgr } from '@ispf/tui';
 
 const COLORS: Color[] = ['white', 'blue', 'green', 'red', 'yellow', 'pink', 'turquoise'];
@@ -9,6 +9,21 @@ const CLASSIC = themeById('CLASSIC');
 
 const terminal = (rows: number, cols: number): Terminal => new Terminal({ rows, cols, allowProposedApi: true });
 const write = (t: Terminal, data: string): Promise<void> => new Promise((done) => t.write(data, done));
+
+const CLUSTERS = ['a', ' ', '日', '本', '한', '😀', '👨‍👩‍👧', '👱‍♂️', '🇩🇪', '❤️', '1️⃣', '⌚', '☰', 'e\u0301', 'か\u3099', 'क्षि', 'ש'];
+
+/** A terminal that knows all wide characters, but like many draws each code point of a family by itself. */
+async function modern(rows: number, cols: number): Promise<Terminal> {
+  const t = terminal(rows, cols);
+  t.unicode.register({
+    version: 'test', wcwidth: codePointWidth,
+    charProperties: (code, before) => (codePointWidth(code) === 0 && before & 6 ? (before & 6) | 1 : codePointWidth(code) << 1),
+  });
+  t.unicode.activeVersion = 'test';
+  // The editor runs without automatic line breaks.
+  await write(t, '\x1b[?7l');
+  return t;
+}
 
 interface Cell { ch: string; fg: number; bg: number }
 
@@ -28,10 +43,23 @@ function expected(frame: ScreenFrame, theme: Theme, rows: number, cols: number, 
   const blank = resolveStyle(theme, { fg: 'blue' });
   const lines = frame.lines.map((runs) => runs.flatMap((run) => {
     const { fg, bg } = resolveStyle(theme, run);
-    return Array.from({ length: run.text.length }, (_, i) => ({ ch: run.text.charAt(i), fg: number(fg), bg: number(bg) }));
+    // Like the terminal, the second half of a wide character counts as a blank.
+    return runCells(run).map((ch) => ({ ch: ch || ' ', fg: number(fg), bg: number(bg) }));
   }));
   return Array.from({ length: rows }, (_, r) => Array.from({ length: cols }, (_, c) =>
     lines[r + top]?.[c + left] ?? { ch: ' ', fg: number(blank.fg), bg: number(blank.bg) }));
+}
+
+/** Leaves out the text of clusters that this terminal draws in its own way; their colors and neighbours must fit. */
+function withoutJoined(got: Cell[][], wanted: Cell[][], frame: ScreenFrame): [Cell[][], Cell[][]] {
+  const joined = frame.lines.map((runs) => {
+    const row = runs.flatMap(runCells);
+    // A letter with marks is drawn alike everywhere.
+    const odd = row.map((cell) => [...cell].length > 1 && (!/^.\p{Mn}+$/u.test(cell) || cell.includes('\ufe0f')));
+    return odd.map((is, i) => is || (row[i] === '' && !!odd[i - 1]));
+  });
+  const clean = (rows: Cell[][]): Cell[][] => rows.map((row, r) => row.map((c, i) => (joined[r]?.[i] ? { ...c, ch: '?' } : c)));
+  return [clean(got), clean(wanted)];
 }
 
 function sample(rows: number, cols: number, seed = 0, cursor = { row: 0, col: 0 }): ScreenFrame {
@@ -59,22 +87,23 @@ describe('screen contents equal the frame', () => {
 
   test('after any series of changes', async () => {
     const change = fc.record({
-      row: fc.nat(9), col: fc.nat(29), text: fc.string({ unit: 'binary', maxLength: 12 }),
+      row: fc.nat(9), col: fc.nat(29),
+      text: fc.oneof(fc.string({ unit: 'binary', maxLength: 12 }), fc.string({ unit: 'grapheme', maxLength: 12 }), fc.array(fc.constantFrom(...CLUSTERS), { maxLength: 12 }).map((a) => a.join(''))),
       fg: fc.constantFrom(...COLORS), input: fc.boolean(), reverse: fc.boolean(), theme: fc.constantFrom(...THEMES),
     });
     await fc.assert(fc.asyncProperty(fc.array(change, { minLength: 1, maxLength: 8 }), async (changes) => {
-      const t = terminal(10, 30);
+      const t = await modern(10, 30);
       const renderer = new Renderer({ color: 'truecolor' });
       const g = new Grid(10, 30);
       for (const { row, col, text, fg, input, reverse, theme } of changes) {
-        // The renderer replaces some characters that a grid lets through; that has its own test.
-        g.put(row, col, Array.from({ length: text.length }, (_, i) => safeChar(text.charAt(i))).join(''), { fg, input, reverse });
+        g.put(row, col, text, { fg, input, reverse });
         const frame = g.frame({ row, col }, 'T');
         await write(t, renderer.render(frame, theme, 10, 30));
-        expect(cells(t)).toEqual(expected(frame, theme, 10, 30));
+        const [got, wanted] = withoutJoined(cells(t), expected(frame, theme, 10, 30), frame);
+        expect(got).toEqual(wanted);
         expect([t.buffer.active.cursorY, t.buffer.active.cursorX]).toEqual([row, col]);
       }
-    }), { numRuns: 60 });
+    }), { numRuns: 200 });
   });
 });
 
@@ -145,8 +174,46 @@ test('no control character reaches the terminal', () => {
   expect(out.split('\x07')).toHaveLength(2);
 });
 
-test('symbols that are two columns wide in newer terminals are replaced', () => {
-  for (const ch of '\u2630\u2637\u268a\u268f\ua960\ua97c\u231a\u26a1\u1160\uffe6') expect(safeChar(ch)).toBe('▯');
+describe('wide characters', () => {
+  const put = (text: string, left = 0): ScreenFrame => {
+    const g = new Grid(1, 12);
+    g.put(0, left, text, { fg: 'green' });
+    return g.frame({ row: 0, col: 0 }, 'T');
+  };
+
+  test('half of one at the edge of the terminal is blank', async () => {
+    const t = await modern(1, 5);
+    const frame = { ...put('日本語ab'), cursor: { row: 0, col: 5 } };
+    await write(t, new Renderer({ color: 'none' }).render(frame, CLASSIC, 1, 5));
+    expect(cells(t)[0]?.map((c) => c.ch)).toEqual([' ', '本', ' ', '語', ' ']);
+    await write(t, new Renderer({ color: 'none' }).render(put('日本語ab'), CLASSIC, 1, 5));
+    expect(cells(t)[0]?.map((c) => c.ch)).toEqual(['日', ' ', '本', ' ', ' ']);
+  });
+
+  test('text after a cluster keeps its column in terminals that draw it differently', async () => {
+    // The emulator's own table is from Unicode 6: all emoji are one column wide.
+    for (const make of [terminal, modern]) {
+      const t = await make(1, 12);
+      await write(t, '\x1b[?7l');
+      const renderer = new Renderer({ color: 'none' });
+      await write(t, renderer.render(put('zzzzzzzzzzzz'), CLASSIC, 1, 12));
+      for (const text of ['👨‍👩‍👧abc', 'x👨‍👩‍👧bc', '❤️abcdef', '日👍🏽ab', 'xy⌚z']) {
+        const frame = put(text);
+        await write(t, renderer.render(frame, CLASSIC, 1, 12));
+        const shown = cells(t)[0]?.map((c) => c.ch) ?? [];
+        frame.lines[0]?.flatMap(runCells).forEach((cell, i) => { if (/^[a-z]$/.test(cell)) expect(shown[i], text).toBe(cell); });
+        expect(shown.join('')).not.toContain('zz');
+      }
+    }
+  });
+
+  test('a cell of the wrong width becomes a placeholder', () => {
+    const line = (cells: string[]): ScreenFrame => ({ ...put(''), cols: cells.length, lines: [[{ text: cells.join(''), fg: 'green', cells }]] });
+    const out = (cells: string[]): string => new Renderer({ color: 'none' }).render(line(cells), CLASSIC, 1, cells.length);
+    expect(out(['日', 'a'])).not.toContain('日');
+    expect(out(['a\x1b[2Jb', 'c'])).not.toContain('\x1b[2Jb');
+    expect(out(['日', ''])).toContain('日');
+  });
 });
 
 test('cursor shape shows insert and overtype mode', () => {

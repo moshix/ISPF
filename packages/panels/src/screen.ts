@@ -1,4 +1,4 @@
-import { Grid, messageText, type Color, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { Grid, clusterEnd, clusterStart, columnMap, fieldShift, isPlain, keepStart, messageText, padColumns, sliceColumns, textColumns, typeInto, type Color, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
 
 /** One panel on the application's stack. */
 export interface Screen {
@@ -36,16 +36,16 @@ export const note = (short: string, long = short, severity: Message['severity'] 
 export function titleLine(title: string, cols: number): string {
   const text = `  ${title}  `;
   const width = cols - 1;
-  const side = Math.max(1, Math.floor((width - text.length) / 2));
-  return ` ${('-'.repeat(side) + text).padEnd(width, '-')}`;
+  const side = Math.max(1, Math.floor((width - textColumns(text)) / 2));
+  return ` ${padColumns('-'.repeat(side) + text, width, '-')}`;
 }
 
 /** Draws the title row with the message in its right corner. */
 export function drawTitle(g: Grid, title: string, message: Message | undefined): void {
   g.put(0, 0, titleLine(title, g.cols), { fg: 'white' });
   if (!message) return;
-  const text = ` ${messageText(message.short.slice(0, 36))} `;
-  g.put(0, g.cols - text.length, text, { fg: 'white' });
+  const text = ` ${messageText(keepStart(message.short, 36))} `;
+  g.put(0, g.cols - textColumns(text), text, { fg: 'white' });
 }
 
 /** A single-line text field with a cursor, shared by all panels. */
@@ -54,33 +54,41 @@ export class TextField {
 
   insert(text: string, insertMode: boolean, width: number): void {
     const clean = text.replace(/[\r\n\t]+/g, ' ');
-    const base = this.value.padEnd(this.cursor);
-    const next = base.slice(0, this.cursor) + clean + base.slice(this.cursor + (insertMode ? 0 : clean.length));
+    const { text: next, at } = typeInto(this.value, this.cursor, clean, insertMode);
     // Long values scroll inside the field; only very long ones are refused.
     if (next.length > Math.max(width, 1024)) return;
     this.value = next;
-    this.cursor += clean.length;
+    this.cursor = at;
   }
 
   /** Handles an editing key. False when the key is not meant for the field. */
   key(key: string): boolean {
     switch (key) {
-      case 'Left': if (this.cursor === 0) return false; this.cursor--; return true;
-      case 'Right': if (this.cursor >= this.value.length) return false; this.cursor++; return true;
+      case 'Left': if (this.cursor === 0) return false; this.cursor = clusterStart(this.value, this.cursor - 1); return true;
+      case 'Right': if (this.cursor >= this.value.length) return false; this.cursor = columnMap(this.value).cluster(this.cursor)[1]; return true;
       case 'Home': this.cursor = 0; return true;
       case 'End': this.cursor = this.value.trimEnd().length; return true;
       case 'Backspace':
-        if (this.cursor > 0) { this.value = this.value.slice(0, this.cursor - 1) + this.value.slice(this.cursor); this.cursor--; }
+        if (this.cursor > 0) {
+          const at = clusterStart(this.value, this.cursor - 1);
+          this.value = this.value.slice(0, at) + this.value.slice(clusterEnd(this.value, this.cursor));
+          this.cursor = at;
+        }
         return true;
-      case 'Delete': this.value = this.value.slice(0, this.cursor) + this.value.slice(this.cursor + 1); return true;
+      case 'Delete': this.value = this.value.slice(0, this.cursor) + this.value.slice(columnMap(this.value).cluster(this.cursor)[1]); return true;
       case 'EraseEof': this.value = this.value.slice(0, this.cursor); return true;
       default: return false;
     }
   }
 
-  /** First visible character when the value is longer than the field. */
+  /** Screen column of the cursor, counted from the start of the value. */
+  get column(): number {
+    return columnMap(this.value).toColumn(this.cursor);
+  }
+
+  /** First visible column when the value is longer than the field. */
   offset(width: number, active: boolean): number {
-    return active ? Math.max(0, this.cursor - width + 1) : 0;
+    return active ? fieldShift(this.value, this.cursor, width) : 0;
   }
 }
 
@@ -137,7 +145,7 @@ export class FormScreen implements Screen {
       const strong = marked || part === '===>';
       const text = marked ? part.slice(2, -2) : part;
       this.texts.push({ row, col, text, strong });
-      col += text.length;
+      col += textColumns(text);
     }
   }
 
@@ -181,10 +189,10 @@ export class FormScreen implements Screen {
       if (!input) continue;
       const width = this.widthOf(f, cols);
       const shift = input.offset(width, f.id === this.active);
-      g.put(f.row, f.col, input.value.slice(shift, shift + width).padEnd(width, pad), { fg: f.fg, input: true });
-      if (f.id === this.active) cursor = { row: f.row, col: f.col + input.cursor - shift };
+      g.put(f.row, f.col, sliceColumns(input.value, shift, width, pad), { fg: f.fg, input: true });
+      if (f.id === this.active) cursor = { row: f.row, col: f.col + input.column - shift };
     }
-    if (this.showLong && this.message) g.put(2, 1, this.message.long.padEnd(cols - 1), { fg: 'white' });
+    if (this.showLong && this.message) g.put(2, 1, padColumns(this.message.long, cols - 1), { fg: 'white' });
     return g.frame(cursor, this.spec.title, { insertMode: this.insertMode, alarm: this.message?.severity === 'error' });
   }
 
@@ -230,7 +238,7 @@ export class FormScreen implements Screen {
     const input = f && this.inputs.get(f.id);
     if (!f || !input) return;
     this.active = f.id;
-    input.cursor = Math.max(0, Math.min(input.value.length, col - f.col));
+    input.cursor = Math.max(0, Math.min(input.value.length, columnMap(input.value).toIndex(Math.max(0, col - f.col))));
   }
 
   private moveField(key: string): void {
@@ -242,7 +250,7 @@ export class FormScreen implements Screen {
     if (key === 'Tab' || key === 'Right') next = this.fields[(i + 1) % n];
     else if (key === 'BackTab' || key === 'Left') next = this.fields[(i + n - 1) % n];
     else {
-      const col = here.col + (this.inputs.get(here.id)?.cursor ?? 0);
+      const col = here.col + (this.inputs.get(here.id)?.column ?? 0);
       const rows = this.fields.map((f) => f.row).filter((r) => (key === 'Down' ? r > here.row : r < here.row));
       const row = key === 'Down' ? Math.min(...rows) : Math.max(...rows);
       next = this.fields.filter((f) => f.row === row).sort((a, b) => distance(a, col) - distance(b, col))[0];
@@ -271,16 +279,22 @@ export interface ListSpec<T extends ListItem> {
   /** Handles a command that the list does not know, such as "S NEWMEMBER". */
   readonly command?: (text: string, list: ListScreen<T>) => Promise<boolean>;
   readonly nameWidth?: number;
+  /** Columns of the longest detail. With it, long names get all the room that the screen has. */
+  readonly detailWidth?: number;
 }
 
 /** Screen row of the first list entry. */
 const FIRST_ROW = 3;
+/** Columns for names where the details leave so much, however short the names are. */
+const USUAL_NAME = 33;
 
 /** A selection list: members, files or search results. */
 export class ListScreen<T extends ListItem> implements Screen {
   readonly topic: string;
   message: Message | undefined;
   private items: readonly T[] = [];
+  /** Columns of the longest name. */
+  private longest = 0;
   private readonly marks = new Map<string, string>();
   private readonly command = new TextField();
   private top = 0;
@@ -310,6 +324,7 @@ export class ListScreen<T extends ListItem> implements Screen {
 
   async reload(): Promise<void> {
     this.items = await this.spec.load();
+    this.longest = this.items.reduce((most, item) => Math.max(most, textColumns(item.name)), 0);
     this.top = Math.min(this.top, Math.max(0, this.items.length - 1));
     this.row = Math.min(this.row, this.items.length - 1);
   }
@@ -319,17 +334,20 @@ export class ListScreen<T extends ListItem> implements Screen {
     this.page = Math.max(1, rows - 3);
     // Lists have their name on the left and the position on the right of the title line.
     const digits = (n: number): string => String(n).padStart(5, '0');
-    const tail = this.message ? messageText(this.message.short.slice(0, 36)) : `ROW ${digits(this.items.length ? this.top + 1 : 0)} OF ${digits(this.items.length)}`;
-    g.put(0, 1, `${this.spec.title} `.padEnd(cols - tail.length - 3, '-').slice(0, cols - tail.length - 3) + ` ${tail} `, { fg: 'white' });
+    const tail = this.message ? messageText(keepStart(this.message.short, 36)) : `ROW ${digits(this.items.length ? this.top + 1 : 0)} OF ${digits(this.items.length)}`;
+    g.put(0, 1, sliceColumns(`${this.spec.title} `, 0, cols - textColumns(tail) - 3, '-') + ` ${tail} `, { fg: 'white' });
     g.put(1, 1, 'COMMAND ===>', { fg: 'white' });
     const width = cols - 32;
     const shift = this.command.offset(width, this.row < 0);
-    g.field(1, 14, width, this.command.value.slice(shift), 'red');
+    g.field(1, 14, width, sliceColumns(this.command.value, shift, width), 'red');
     g.put(1, cols - 17, 'SCROLL ===>', { fg: 'white' });
     g.put(1, cols - 5, 'PAGE', { fg: 'red' });
+    const least = this.spec.nameWidth ?? 24;
+    const { detailWidth, heading } = this.spec;
+    const nameWidth = detailWidth === undefined ? least : Math.max(least, Math.min(cols - 4 - detailWidth, Math.max(USUAL_NAME, this.longest)));
     const long = this.message && this.message.long !== this.message.short ? this.message.long : undefined;
-    g.put(2, long ? 1 : 3, long ?? this.spec.heading, { fg: long ? 'white' : 'blue' });
-    const nameWidth = this.spec.nameWidth ?? 24;
+    // The headings after the name move with their columns.
+    g.put(2, long ? 1 : 3, long ?? heading.slice(0, least + 1).padEnd(nameWidth + 1) + heading.slice(least + 1), { fg: long ? 'white' : 'blue' });
     for (let i = 0; i < this.page; i++) {
       const item = this.items[this.top + i];
       const at = i + FIRST_ROW;
@@ -338,11 +356,11 @@ export class ListScreen<T extends ListItem> implements Screen {
         continue;
       }
       g.field(at, 1, 1, this.marks.get(item.name) ?? '', 'red');
-      const name = item.name.length > nameWidth ? `${item.name.slice(0, nameWidth - 1)}+` : item.name;
+      const name = textColumns(item.name) > nameWidth ? `${sliceColumns(item.name, 0, nameWidth - 1)}+` : item.name;
       g.put(at, 3, name, { fg: 'blue' });
       g.put(at, 4 + nameWidth, item.detail, { fg: 'blue' });
     }
-    const cursor = this.row < 0 ? { row: 1, col: 14 + this.command.cursor - shift } : { row: FIRST_ROW + this.row - this.top, col: 1 };
+    const cursor = this.row < 0 ? { row: 1, col: 14 + this.command.column - shift } : { row: FIRST_ROW + this.row - this.top, col: 1 };
     return g.frame(cursor, this.spec.title, { alarm: this.message?.severity === 'error' });
   }
 
@@ -393,7 +411,8 @@ export class ListScreen<T extends ListItem> implements Screen {
   private typeText(text: string): void {
     const item = this.items[this.row];
     if (!item) { this.command.insert(text, false, 60); return; }
-    const value = text.slice(0, 1).toUpperCase();
+    // The field has one column, and all line commands are plain letters.
+    const value = isPlain(text) ? text.slice(0, 1).toUpperCase() : '';
     if (value.trim()) this.marks.set(item.name, value);
     else this.marks.delete(item.name);
   }

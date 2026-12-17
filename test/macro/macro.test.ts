@@ -43,6 +43,19 @@ NEW = reverse(L) "it's"
     expect(texts(s)).toEqual(['one', 'two']);
   });
 
+  it('cuts no character at a record length, in a note or in a template', async () => {
+    const wide = `${'x'.repeat(71)}😀`;
+    const { s } = setup(['one', '日😀b'], `${M}
+'LINE_AFTER 0 = NOTELINE "${wide}"'
+'LINE_AFTER .ZL = "${wide}"'
+'LINE_BEFORE 1 = DATALINE <1 "a😀b" 3 "Z">'`);
+    await cmd(s, 't');
+    expect(s.message?.long).toBeUndefined();
+    expect(texts(s).join('').isWellFormed()).toBe(true);
+    expect(texts(s)[0]).toBe('a Zb');
+    expect(s.store.lines.find((l) => l.kind === 'note')?.text).toBe('x'.repeat(71));
+  });
+
   it('finds, changes and counts', async () => {
     const { s, said } = setup(['a b', 'b', 'c'], `${M}
 'FIND b ALL'; '(H,LN) = FIND_COUNTS'; say rc H LN

@@ -94,7 +94,8 @@ describe('review findings', () => {
     expect(s.cursor.col).toBe(1);
     s.insertMode = false;
     await s.handle({ type: 'text', text: 'x' });
-    expect(texts(s)[0]).toBe('axb');
+    // The emoji had two columns, so the text after it stays in its column.
+    expect(texts(s)[0]).toBe('ax b');
     s.cursor = { zone: 'text', id: s.store.at(1)!.id, col: 0 };
     await s.handle({ type: 'key', key: 'Delete' });
     expect(texts(s)[1]).toBe('');
@@ -105,6 +106,13 @@ describe('review findings', () => {
 });
 
 describe('PROFILE', () => {
+  it.each(['INSERT', 'INSERT YES', 'INSERT ON OFF', 'insert 3'])('%s is no profile name', async (operand) => {
+    const s = open(['x']);
+    const { name } = s.profile;
+    await cmd(s, `PROFILE ${operand}`);
+    expect([s.message?.severity, s.profile.name]).toEqual(['error', name]);
+    expect(s.message?.long).toContain('INSERT ON');
+  });
   it('INSERT OFF makes typing replace text, and is kept for the file type', async () => {
     const s = open(['abc']);
     const saved: (boolean | undefined)[] = [];

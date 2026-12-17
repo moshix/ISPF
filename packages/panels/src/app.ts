@@ -1,8 +1,8 @@
 import { access, constants, copyFile, mkdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
-import { CommandError, THEMES, themeById, type EditSession, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
-import { decode, fileTarget, libraryPath, listFolder, memberTarget, pathTarget, patternMatcher, resolveTarget, sameFile, type DataSet, type FileEntry, type LibraryConfig, type Settings, type Target } from '@ispf/files';
+import { CommandError, THEMES, keepEnd, themeById, type EditSession, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
+import { decode, fileTarget, libraryPath, listFolder, memberTarget, pathTarget, patternMatcher, resolveTarget, sameFile, showTime, TIME_WIDTH, type DataSet, type FileEntry, type LibraryConfig, type Settings, type Target } from '@ispf/files';
 import { MacroRunner, createEngine, programEnvironment } from '@ispf/macro';
 import type { AppOptions, AppPort, OpenOptions } from './contract.ts';
 import { EditScreen, type EditServices } from './editscreen.ts';
@@ -60,6 +60,8 @@ export class App implements AppPort, Navigator {
   private cols = 80;
   private queue: InputEvent[] = [];
   private working = false;
+  /** A question about unsaved changes was opened and not drawn yet. */
+  private unseen = false;
   private exited = false;
   private prompt: ((answer: string) => void) | undefined;
   private output: string[] = [];
@@ -90,6 +92,12 @@ export class App implements AppPort, Navigator {
       clipboardWrite: (t) => options.clipboard.write(t),
       runMacro: (s, name, args) => this.runMacro(s, name, args),
       closed: (screen) => this.editClosed(screen),
+      confirmLeave: (screen, jump) => {
+        this.ownerOf(screen).stack.push(this.confirmLeave(screen, jump));
+        // Keys that were typed ahead must not answer a question that nobody has seen.
+        this.queue = [];
+        this.unseen = true;
+      },
     };
   }
 
@@ -150,6 +158,7 @@ export class App implements AppPort, Navigator {
   }
 
   render(): ScreenFrame {
+    this.unseen = false;
     const { cols } = this.size;
     const regions = this.regions();
     const frames = regions.map((r) => (r.logical.stack.at(-1) ?? this.primaryMenu()).render(r.rows, cols));
@@ -237,14 +246,21 @@ export class App implements AppPort, Navigator {
     // The first load runs before the list exists, so `load` looks it up here.
     const own: { list?: Screen } = {};
     const list = await ListScreen.open<LogicalItem>({
-      title: 'ISPF TASK LIST', topic: 'SPLIT', heading: 'SCREEN  PANEL', nameWidth: 7,
+      title: 'ISPF TASK LIST', topic: 'SPLIT', heading: 'SCREEN  PANEL                S goes to a screen, C stops its command', nameWidth: 7,
       load: async () => this.logicals.map((logical, i) => {
         // This list itself is on top of the screen that it was called from.
         const shown = logical.stack.filter((s) => s !== own.list).at(-1);
         return { name: String(i + 1), detail: `${logical === home ? '*' : ' '} ${shown?.heading ?? ''}`, logical };
       }),
       act: async (action, item) => {
-        if (action !== 'S') return note('Invalid selection', 'S goes to a screen', 'error');
+        if (action === 'C') {
+          // All keys of a running command go to the command. One that ignores Ctrl+C is ended here.
+          const commands = item.logical.stack.filter((s) => s instanceof CommandScreen && s.running);
+          if (!commands.length) return note('No command running', `No command is running in screen ${item.name}`, 'error');
+          for (const s of commands) if (s instanceof CommandScreen) s.stop();
+          return note('Command stopped', `The command of screen ${item.name} gets a moment to end and is then killed`);
+        }
+        if (action !== 'S') return note('Invalid selection', 'S goes to a screen, C stops its command', 'error');
         this.back();
         this.activate(item.logical);
         return undefined;
@@ -254,13 +270,18 @@ export class App implements AppPort, Navigator {
     this.push(list);
   }
 
-  /** Ends the active logical screen, and the application with the last one. */
-  private exit(): void {
+  /** Ends a logical screen, normally the active one, and the application with the last one. */
+  private exit(ended = this.active): void {
     if (this.exited) return;
     if (this.logicals.length > 1) {
-      const ended = this.active;
-      const next = this.view?.screens.find((l) => l !== ended) ?? (this.previous !== ended ? this.previous : undefined);
       this.logicals = this.logicals.filter((l) => l !== ended);
+      if (ended !== this.active) {
+        // The user looks at another screen and stays there.
+        if (this.view?.screens.includes(ended)) this.view = undefined;
+        if (this.previous === ended) this.previous = undefined;
+        return;
+      }
+      const next = this.view?.screens.find((l) => l !== ended) ?? (this.previous !== ended ? this.previous : undefined);
       this.view = undefined;
       this.active = next && this.logicals.includes(next) ? next : this.logicals[0]!;
       this.previous = undefined;
@@ -279,6 +300,10 @@ export class App implements AppPort, Navigator {
 
   hasUnsavedChanges(): boolean {
     return this.allScreens.some((s) => s instanceof EditScreen && s.dirty);
+  }
+
+  get commandRunning(): boolean {
+    return this.allScreens.some((s) => s instanceof CommandScreen && s.running);
   }
 
   get busy(): boolean {
@@ -307,7 +332,7 @@ export class App implements AppPort, Navigator {
   }
 
   handle(event: InputEvent): void {
-    if (this.exited) return;
+    if (this.exited || (this.unseen && event.type !== 'resize')) return;
     // Busy can also mean an ordinary key; Escape must not discard the keys typed before it then.
     const stoppable = this.runner.running || this.searching || this.prompt;
     if (this.working && stoppable && event.type === 'key' && event.key === 'Escape') {
@@ -495,8 +520,10 @@ export class App implements AppPort, Navigator {
     while (this.stack.length) {
       const top = this.stack.at(-1);
       if (top instanceof EditScreen && !top.session.closed) {
+        top.jump = path;
         await top.session.execute('END');
-        // AUTOSAVE OFF, or a failed save: stay, so that nothing is lost.
+        top.jump = undefined;
+        // The user is asked first, AUTOSAVE is OFF, or saving failed: stay, so that nothing is lost.
         if (!top.session.closed) return;
         top.flushRecovery();
         if (top.target.path && !top.session.readOnly) this.options.state.clearRecovery(top.target.path);
@@ -510,13 +537,23 @@ export class App implements AppPort, Navigator {
     if (path !== 'RETURN') await this.option(path);
   }
 
+  /** The logical screen that has the panel. */
+  private ownerOf(screen: Screen): Logical {
+    return this.logicals.find((l) => l.stack.includes(screen)) ?? this.active;
+  }
+
   private async editClosed(screen: EditScreen): Promise<void> {
-    const i = this.stack.indexOf(screen);
-    if (i >= 0) this.stack.splice(i, 1);
+    // A macro can go to another screen before it ends the session, so this may not be the active one.
+    const owner = this.ownerOf(screen);
+    owner.stack = owner.stack.filter((s) => s !== screen);
     const { closed } = screen.session;
-    if (screen.jump) { await this.jump(screen.jump.replace(/^=/, '')); return; }
-    if (!this.stack.length) { this.exit(); return; }
-    const top = this.stack.at(-1);
+    if (screen.jump) {
+      this.activate(owner);
+      await this.jump(screen.jump.replace(/^=/, ''));
+      return;
+    }
+    if (!owner.stack.length) { this.exit(owner); return; }
+    const top = owner.stack.at(-1);
     const name = screen.target.path ? basename(screen.target.path) : '';
     if (top && name && closed === 'saved') top.message = note(`${name} saved`, `${screen.target.path} was saved`);
     if (top && name && closed === 'cancelled') top.message = note(`${name} not changed`, `Changes to ${screen.target.path} were cancelled`);
@@ -533,8 +570,6 @@ export class App implements AppPort, Navigator {
       case '6': this.push(this.commandPanel()); break;
       case 'T': this.push(this.tutorial()); break;
       case 'X': this.exit(); break;
-      case '4': case '5': case 'S': case 'C':
-        throw new CommandError('Option not available', `Option ${first} is not available in this release`);
       default: throw new CommandError('Invalid option', `"${path}" is not an option of this menu`);
     }
   }
@@ -558,11 +593,7 @@ export class App implements AppPort, Navigator {
         `    [[1]]   BROWSE      - Display source data or output listings  TERMINAL - ${this.options.terminal}`,
         `    [[2]]   EDIT        - Create or change source data            PF KEYS  - ${this.settings.pfKeys}`,
         `    [[3]]   UTILITIES   - Perform utility functions               VERSION  - ${VERSION}`,
-        '    [[4]]   FOREGROUND  - Invoke language processors in foreground',
-        '    [[5]]   BATCH       - Submit job for language processing',
         '    [[6]]   COMMAND     - Enter system command, shell or REXX program',
-        '    [[S]]   SDSF        - System Display and Search Facility',
-        '    [[C]]   CHANGES     - Display summary of changes for this release',
         '    [[T]]   TUTORIAL    - Display information about ISPF/PDF',
         '    [[X]]   EXIT        - Terminate ISPF using log and list defaults',
         '',
@@ -611,7 +642,7 @@ export class App implements AppPort, Navigator {
       title: 'TERMINAL CHARACTERISTICS', topic: 'SETTINGS', focus: 'screen',
       values: {
         screen: s.screen, pf: String(s.pfKeys), pad: s.pad === ' ' ? 'B' : s.pad, delim: s.delimiter,
-        enter: s.enterMode === 'ispf' ? 'ISPF' : 'LINE', insert: s.insertMode ? 'YES' : 'NO',
+        enter: s.enterMode === 'ispf' ? 'ISPF' : 'LINE', insert: s.insertMode ? 'YES' : 'NO', leave: s.confirmLeave ? 'YES' : 'NO',
       },
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
@@ -627,6 +658,8 @@ export class App implements AppPort, Navigator {
         ' ENTER KEY         ===> «enter»     (ISPF - Process commands)',
         '                                    (LINE - Start a new line in the data)',
         ' INSERT MODE       ===> «insert»    (YES or NO - for the editor; panels type over)',
+        ' CONFIRM LEAVE     ===> «leave»     (YES - Ask before leaving a changed file)',
+        '                                    (NO  - AUTOSAVE of the profile decides)',
         '',
         ' Press [[ENTER]] to save, or [[END]] to leave without saving.',
       ],
@@ -646,8 +679,11 @@ export class App implements AppPort, Navigator {
         if (enter !== 'ISPF' && enter !== 'LINE') return form.fail('enter', 'Enter ISPF or LINE');
         const insert = form.get('insert').toUpperCase();
         if (!/^(Y|YES|N|NO)$/.test(insert)) return form.fail('insert', 'Enter YES or NO');
+        const leave = form.get('leave').toUpperCase();
+        if (!/^(Y|YES|N|NO)$/.test(leave)) return form.fail('leave', 'Enter YES or NO');
         Object.assign(s, {
           screen, pfKeys: pf === '12' ? 12 : 24, delimiter, pad, enterMode: enter === 'ISPF' ? 'ispf' : 'newline', insertMode: insert.startsWith('Y'),
+          confirmLeave: leave.startsWith('Y'),
         } satisfies Partial<Settings>);
         if (this.persist()) form.message = note('Settings saved', 'Files that are already open keep their Enter and insert settings');
       },
@@ -855,7 +891,7 @@ export class App implements AppPort, Navigator {
     const match = patternMatcher(pattern);
     const name = sets[0]!.qualifiers.join('.');
     const list = await ListScreen.open<FileItem>({
-      title: `${browse ? 'BROWSE' : 'EDIT'} --- ${name}`, topic: 'LIST', heading: 'NAME                     CHANGED               SIZE',
+      title: `${browse ? 'BROWSE' : 'EDIT'} --- ${name}`, topic: 'LIST', ...FILE_COLUMNS,
       load: async () => {
         const items = new Map<string, FileItem>();
         for (const ds of sets) {
@@ -879,7 +915,7 @@ export class App implements AppPort, Navigator {
 
   private async showFolder(path: string, select: 'E' | 'B', options: ListOptions = {}): Promise<void> {
     this.push(await ListScreen.open<FileItem>({
-      title: `DSLIST --- ${path.length > 50 ? `...${path.slice(-47)}` : path}`, topic: 'LIST', heading: 'NAME                                     CHANGED               SIZE', nameWidth: 40,
+      title: `DSLIST --- ${keepEnd(path, 50)}`, topic: 'LIST', ...FILE_COLUMNS,
       load: async () => [
         ...(dirname(path) === path ? [] : [{ name: '..', detail: FOLDER_DETAIL, entry: { name: '..', path: dirname(path), folder: true, link: false, size: 0, modified: new Date(0) } }]),
         ...(await listFolder(path)).map(fileItem),
@@ -992,6 +1028,32 @@ export class App implements AppPort, Navigator {
         if ((await stat(path)).isDirectory()) throw new CommandError('Is a folder', 'Folders cannot be deleted here');
         await rm(path);
         await this.backAndReload(note(`${basename(path)} deleted`));
+      },
+    });
+  }
+
+  /** Asks what to do with unsaved changes. Nothing is saved or lost without an answer. */
+  private confirmLeave(screen: EditScreen, jump: string | undefined): Screen {
+    const [file = '', folder = ''] = showPath(screen.target.path);
+    return this.form({
+      title: 'CONFIRM LEAVE', topic: 'LEAVE', focus: 'answer',
+      rows: [
+        ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
+        // A part of a split screen can have only four rows: the name and the question must be in them.
+        file,
+        ' Unsaved changes: S saves, D discards, F3 goes back ===> «answer»',
+        folder,
+        '',
+        ' [[S]] - Save the changes and leave',
+        ' [[D]] - Leave without saving; the changes are lost',
+        ' Press F3, or Enter without an answer, to go back to editing.',
+      ],
+      submit: async (form, command) => {
+        if (command) throw new CommandError('Invalid command', `"${command}" is not a command of this panel`);
+        const answer = form.get('answer').toUpperCase();
+        if (answer && answer !== 'S' && answer !== 'D') return form.fail('answer', 'Enter S or D', 'S saves, D leaves without saving, and F3 goes back to editing');
+        this.back();
+        if (answer) await screen.leave(answer === 'S', jump);
       },
     });
   }
@@ -1209,19 +1271,21 @@ export class App implements AppPort, Navigator {
   }
 }
 
-const FOLDER_DETAIL = `${' '.repeat(18)}    <folder>`.slice(0, 30);
+/** The columns after the name: the time of the change, the size and, for folders, the type. */
+const fileColumns = (changed: string, size: string, type: string): string => `${changed.padEnd(TIME_WIDTH)}  ${size.padStart(10)}  ${type}`;
+const FOLDER_DETAIL = fileColumns('', '', 'FOLDER');
+const FILE_COLUMNS = { heading: `${'NAME'.padEnd(25)}${fileColumns('CHANGED', 'SIZE', 'TYPE')}`, nameWidth: 24, detailWidth: FOLDER_DETAIL.length } as const;
 
 type ListOptions = { readonly profile?: string; readonly macro?: string };
 
 /** Panel rows for a file: its name on one line, and its folder, shortened at the start, on another. */
 function showPath(path: string): { plain: string }[] {
   const folder = dirname(path);
-  return [{ plain: ` FILE:    ${basename(path)}` }, { plain: ` FOLDER:  ${folder.length > 66 ? `...${folder.slice(-63)}` : folder}` }];
+  return [{ plain: ` FILE:    ${basename(path)}` }, { plain: ` FOLDER:  ${keepEnd(folder, 66)}` }];
 }
 
 function fileItem(entry: FileEntry): FileItem {
-  const when = `${entry.modified.getFullYear()}/${String(entry.modified.getMonth() + 1).padStart(2, '0')}/${String(entry.modified.getDate()).padStart(2, '0')} ${entry.modified.toTimeString().slice(0, 5)}`;
-  return { name: entry.name, detail: entry.folder ? FOLDER_DETAIL : `${when}  ${String(entry.size).padStart(10)}`, entry };
+  return { name: entry.name, detail: entry.folder ? FOLDER_DETAIL : fileColumns(showTime(entry.modified), String(entry.size), ''), entry };
 }
 
 async function searchFiles(root: string, text: string, match: (name: string) => boolean, signal: AbortSignal): Promise<HitItem[]> {

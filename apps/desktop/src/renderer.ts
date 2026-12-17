@@ -115,17 +115,25 @@ function zoom(how: Zoom): void {
 const ruler = document.createElement('canvas').getContext('2d');
 if (ruler) ruler.font = `100px ${getComputedStyle(document.body).fontFamily}`;
 const normalWidth = ruler?.measureText('M').width ?? 0;
-const widths = new Map<string, boolean>();
+const widths = new Map<string, number>();
 
-/** Measuring is slow, so every character is measured only once. */
+/** Width in normal characters. Measuring is slow, so every character is measured only once. */
+function widthOf(text: string): number {
+  let width = widths.get(text);
+  if (width === undefined) {
+    width = ruler && normalWidth ? ruler.measureText(text).width / normalWidth : 1;
+    if (widths.size >= 10_000) widths.clear();
+    widths.set(text, width);
+  }
+  return width;
+}
+
+/** Letters that are written from right to left. Side by side in one box the browser would turn them around. */
+const RIGHT_TO_LEFT = /[\u0590-\u08ff\ufb1d-\ufdff\ufe70-\ufeff]/;
+
 function hasNormalWidth(ch: string): boolean {
   if (ch >= ' ' && ch <= '~') return true;
-  let normal = widths.get(ch);
-  if (normal === undefined) {
-    normal = !!ruler && Math.abs(ruler.measureText(ch).width - normalWidth) < 0.01;
-    widths.set(ch, normal);
-  }
-  return normal;
+  return !RIGHT_TO_LEFT.test(ch) && Math.abs(widthOf(ch) - 1) < 0.0002;
 }
 
 /**
@@ -137,17 +145,23 @@ function drawRow(row: HTMLElement, runs: readonly Run[], message: FrameMessage):
   let col = 0;
   for (const run of runs) {
     const { fg, bg } = resolveStyle(message.theme, run);
-    for (const text of segments(run.text, hasNormalWidth)) {
+    for (const { text, cols, alone } of segments(run, hasNormalWidth)) {
       if (text.trim() || bg !== message.theme.background) {
         const part = document.createElement('span');
         part.textContent = text;
         part.style.left = `${col * metrics.cellWidth}px`;
-        part.style.width = `${text.length * metrics.cellWidth}px`;
+        part.style.width = `${cols * metrics.cellWidth}px`;
+        if (alone) {
+          part.className = 'alone';
+          // A picture or letter of another font that is too large for its columns becomes smaller.
+          const natural = widthOf(text);
+          if (natural > cols) part.style.fontSize = `${(metrics.font * cols) / natural}px`;
+        }
         part.style.color = fg;
         if (bg !== message.theme.background) part.style.backgroundColor = bg;
         parts.push(part);
       }
-      col += text.length;
+      col += cols;
     }
   }
   row.replaceChildren(...parts);
@@ -177,11 +191,23 @@ function paint(message: FrameMessage): void {
   paintCursor(message);
 }
 
+/** The content of one column, or undefined outside the row. */
+function cellText(runs: readonly Run[] | undefined, col: number): string | undefined {
+  let first = 0;
+  for (const run of runs ?? []) {
+    const length = run.cells?.length ?? run.text.length;
+    if (col < first + length) return run.cells ? run.cells[col - first] : run.text.charAt(col - first);
+    first += length;
+  }
+  return undefined;
+}
+
 function paintCursor({ frame, theme }: FrameMessage): void {
   const left = `${frame.cursor.col * metrics.cellWidth}px`;
   const top = `${frame.cursor.row * metrics.cellHeight}px`;
   // Insert mode shows a bar between characters, overtype mode a full block.
-  const width = `${frame.insertMode ? Math.max(2, Math.round(metrics.cellWidth / 5)) : metrics.cellWidth}px`;
+  const onWide = cellText(frame.lines[frame.cursor.row], frame.cursor.col + 1) === '';
+  const width = `${frame.insertMode ? Math.max(2, Math.round(metrics.cellWidth / 5)) : metrics.cellWidth * (onWide ? 2 : 1)}px`;
   const moved = cursorBox.style.left !== left || cursorBox.style.top !== top;
   Object.assign(cursorBox.style, { left, top, width, height: `${metrics.cellHeight}px` });
   if (moved) {

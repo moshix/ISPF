@@ -1,3 +1,5 @@
+import { eachGlyph, glyph, isPlain, sliceColumns, type Glyph } from './width.ts';
+
 /** The only contract between the editor core and the two front ends. */
 export type Color = 'white' | 'blue' | 'green' | 'red' | 'yellow' | 'pink' | 'turquoise';
 
@@ -10,7 +12,16 @@ export interface Style {
 
 export interface Run extends Style {
   readonly text: string;
+  /**
+   * One entry for each column, joined they are `text`. An entry holds a whole cluster, such
+   * as a letter with its accents; the second column of a wide one is an empty string.
+   * Without this list every UTF-16 unit of `text` is one column.
+   */
+  readonly cells?: readonly string[];
 }
+
+/** The content of each column of a run. */
+export const runCells = (run: Run): readonly string[] => run.cells ?? run.text.split('');
 
 export interface Position {
   readonly row: number;
@@ -20,7 +31,7 @@ export interface Position {
 export interface ScreenFrame {
   readonly rows: number;
   readonly cols: number;
-  /** One list of styled runs per row. The text of each row is exactly `cols` long. */
+  /** One list of styled runs per row. Each row has exactly `cols` columns: see Run.cells. */
   readonly lines: readonly (readonly Run[])[];
   readonly cursor: Position;
   readonly insertMode: boolean;
@@ -55,26 +66,14 @@ export type InputEvent =
 const SAME = (a: Style, b: Style): boolean =>
   a.fg === b.fg && !!a.input === !!b.input && !!a.reverse === !!b.reverse;
 
-/**
- * Every column holds exactly one character. Control, combining, surrogate and
- * double-width characters would break the grid, so they are shown as a
- * placeholder. Only the display changes: the file's text is never touched.
- */
+/** What the screen shows for a single character. Only the display changes: the file's text is never touched. */
 export function displayChar(ch: string): string {
-  const c = ch.charCodeAt(0);
-  if (c >= 0x20 && c < 0x7f) return ch;
-  if (c === 9) return '»';
-  if (c < 0xa0) return '.';
-  if (c === 0xad || (c >= 0x300 && c <= 0x36f) || (c >= 0x200b && c <= 0x200f) || (c >= 0x2028 && c <= 0x202e)) return '.';
-  if ((c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf) || (c >= 0xac00 && c <= 0xd7a3)) return '▯';
-  if (c >= 0xd800 && c <= 0xfaff) return '▯';
-  if (c >= 0xfe00 && c <= 0xfe6f) return '▯';
-  if (c >= 0xff00 && c <= 0xff60) return '▯';
-  return ch;
+  return ch >= ' ' && ch <= '~' ? ch : glyph(ch).text;
 }
 
 /** A mutable character grid that is turned into an immutable frame. */
 export class Grid {
+  /** One cluster for each column; the second column of a wide one is empty, as in Run.cells. */
   private readonly chars: string[][];
   private readonly styles: Style[][];
 
@@ -88,22 +87,59 @@ export class Grid {
     const chars = this.chars[row];
     const styles = this.styles[row];
     if (!chars || !styles) return;
-    for (let i = 0; i < text.length && col + i < this.cols; i++) {
-      if (col + i < 0) continue;
-      chars[col + i] = displayChar(text.charAt(i));
-      styles[col + i] = style;
+    if (isPlain(text)) {
+      const first = Math.max(0, -col);
+      const end = Math.min(text.length, this.cols - col);
+      if (first >= end) return;
+      this.freeEdges(chars, col + first, col + end);
+      for (let i = first; i < end; i++) {
+        chars[col + i] = displayChar(text.charAt(i));
+        styles[col + i] = style;
+      }
+      return;
     }
+    let at = col;
+    eachGlyph(text, (shown) => {
+      this.cell(row, at, shown, style);
+      at += shown.width;
+    });
+  }
+
+  /** Writes one cluster. When only half of a wide one is on the grid, that half is blank. */
+  cell(row: number, col: number, shown: Pick<Glyph, 'text' | 'width'>, style: Style): void {
+    const chars = this.chars[row];
+    const styles = this.styles[row];
+    const end = col + shown.width;
+    if (!chars || !styles || end <= 0 || col >= this.cols) return;
+    const whole = col >= 0 && end <= this.cols;
+    this.freeEdges(chars, Math.max(0, col), Math.min(this.cols, end));
+    for (let c = Math.max(0, col); c < Math.min(this.cols, end); c++) {
+      chars[c] = !whole ? ' ' : c === col ? shown.text : '';
+      styles[c] = style;
+    }
+  }
+
+  /** Writing over one half of a wide character makes the other half blank. */
+  private freeEdges(chars: string[], from: number, to: number): void {
+    if (chars[from] === '') chars[from - 1] = ' ';
+    if (chars[to] === '') chars[to] = ' ';
   }
 
   /** Writes an input field: the value padded to the field width. */
   field(row: number, col: number, width: number, value: string, fg: Color): void {
-    this.put(row, col, value.slice(0, width).padEnd(width), { fg, input: true });
+    this.put(row, col, sliceColumns(value, 0, width), { fg, input: true });
   }
 
   restyle(row: number, col: number, length: number, change: (s: Style) => Style): void {
     const styles = this.styles[row];
-    if (!styles) return;
-    for (let c = Math.max(0, col); c < Math.min(this.cols, col + length); c++) {
+    const chars = this.chars[row];
+    if (!styles || !chars || length <= 0) return;
+    let first = Math.max(0, col);
+    let end = Math.min(this.cols, col + length);
+    // Both halves of a wide character always look the same.
+    if (first < end && chars[first] === '') first--;
+    if (first < end && chars[end] === '') end++;
+    for (let c = first; c < end; c++) {
       const s = styles[c];
       if (s) styles[c] = change(s);
     }
@@ -122,7 +158,9 @@ export class Grid {
         const a = styles[start];
         const b = styles[c];
         if (a && (c === chars.length || !b || !SAME(a, b))) {
-          runs.push({ text: chars.slice(start, c).join(''), fg: a.fg, input: !!a.input, reverse: !!a.reverse });
+          const cells = chars.slice(start, c);
+          const run: Run = { text: cells.join(''), fg: a.fg, input: !!a.input, reverse: !!a.reverse };
+          runs.push(cells.every((cell) => cell.length === 1) ? run : { ...run, cells });
           start = c;
         }
       }

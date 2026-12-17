@@ -47,7 +47,9 @@ commit=$(git rev-parse --verify --quiet HEAD) || fail "there are no commits yet"
 [ -z "$(git status --porcelain)" ] || fail "there are changes that are not committed (see git status)"
 gh auth status --hostname github.com >/dev/null 2>&1 || fail "sign in first with: gh auth login"
 gh api "repos/$repo/commits/$commit" --silent >/dev/null 2>&1 || fail "commit ${commit:0:7} is not on GitHub; run git push first"
-if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+if state=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft 2>/dev/null); then
+  # An upload that failed leaves a draft behind.
+  [ "$state" != true ] || fail "a draft of $tag exists already; publish it on github.com, or delete it with: gh release delete $tag --repo $repo"
   fail "release $tag exists already; raise the version in package.json first"
 fi
 # An existing tag on another commit would give a release of the wrong code.
@@ -57,18 +59,23 @@ tagged=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | tail -1 | c
 if [ -n "$build" ] && [ -z "$dry" ]; then ./build.sh all; fi
 
 files=()
-for system in mac linux win; do
+# WINDOWS: for system in mac linux win; do
+for system in mac linux; do
   found=''
   for file in bin/*-"$version"-"$system"-*; do
     [ -f "$file" ] || continue
     case "$file" in *.blockmap|*.7z) continue ;; esac
-    # Packages from before this commit may hold older code.
-    [ "$(node -p 'Math.floor(require("fs").statSync(process.argv[1]).mtimeMs / 1000)' "$file")" -ge "$(git show -s --format=%ct HEAD)" ] \
-      || echo "WARNING: $file is older than the last commit; --build makes it new" >&2
     files+=("$file")
     found=1
   done
   [ -n "$found" ] || fail "bin/ has no $system packages of version $version; run ./build.sh or use --build"
+  # build.sh records the code it used. Documentation may differ, because it is not in the packages.
+  built=$(cat "bin/.source-$system" 2>/dev/null) || built=''
+  if [ -z "$built" ] || ! git diff --quiet "$built" "$commit" -- . ':!README.md' ':!docs' 2>/dev/null; then
+    stale="the $system packages in bin/ were not built from commit ${commit:0:7}; use --build"
+    # With --dry-run --build they would be built again, so this is not a problem.
+    if [ -n "$dry" ] && [ -n "$build" ]; then echo "Note: ${stale%;*}; --build will replace them"; else fail "$stale"; fi
+  fi
 done
 
 work=$(mktemp -d)

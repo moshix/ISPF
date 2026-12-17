@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { build } from 'esbuild';
 import { afterAll, describe, expect, it } from 'vitest';
-import { frameText, type InputEvent, type NamedKey, type ScreenFrame } from '@ispf/core';
+import { frameText, runCells, type InputEvent, type NamedKey, type ScreenFrame } from '@ispf/core';
 import type { Navigator } from '@ispf/panels';
 import { ShellScreen, nearestColor, shellCommand, type ShellResult } from '../../packages/panels/src/shellscreen.ts';
 
@@ -99,7 +99,22 @@ describe.skipIf(!usable)('shell panel', () => {
     expect(r).toEqual({ status: '*** Return code 3', text: ['hello', '7'.padStart(100, '0'), 'é 漢 x', folder], fullScreen: false, interactive: false });
     expect(s.screen.running).toBe(false);
     expect(s.render().rawKeys).toBe(false);
-    for (const row of s.render().lines) expect(row.map((x) => x.text).join('')).toHaveLength(80);
+    for (const row of s.render().lines) expect(row.flatMap(runCells)).toHaveLength(80);
+  });
+
+  it('shows and copies wide characters', async () => {
+    const s = new Shell('printf "日本😀e\\314\\201한|\\n👨‍👩‍👧|\\n❤️|\\n"');
+    await s.exit();
+    const rows = s.render().lines.map((row) => row.flatMap(runCells));
+    expect(rows[0]?.slice(0, 10)).toEqual(['日', '', '本', '', '😀', '', 'e\u0301', '한', '', '|']);
+    // Programs count each code point, so the panel does the same: a family is shown as its members.
+    expect(rows[1]?.slice(0, 7)).toEqual(['👨', '', '👩', '', '👧', '', '|']);
+    expect(rows[2]?.slice(0, 2)).toEqual(['❤', '|']);
+    for (const row of rows) expect(row).toHaveLength(80);
+    await s.screen.handle({ type: 'mouse', action: 'down', at: { row: 0, col: 3 } });
+    await s.screen.handle({ type: 'mouse', action: 'drag', at: { row: 0, col: 4 } });
+    expect(s.screen.selectedText()).toBe('本😀');
+    expect(s.render().lines[0]?.filter((r) => r.reverse).map((r) => r.text)).toEqual(['本😀']);
   });
 
   it('loses no output at the end', async () => {
@@ -198,6 +213,34 @@ describe.skipIf(!usable)('shell panel', () => {
     expect(r.text).toEqual(['before', 'after']);
   });
 
+  it('loses no keys before a Ctrl+C that arrives together with them', async () => {
+    // Straight to the helper, because only one write makes sure that it reads all keys at once.
+    const program = spawn(process.env['ISPF_PTY_HELPER'] || resolve('dist/native/ispf-pty'), [String(process.pid)], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const part = (bytes: Buffer): Buffer => {
+      const length = Buffer.alloc(4);
+      length.writeUInt32LE(bytes.length);
+      return Buffer.concat([length, bytes]);
+    };
+    let output = '';
+    program.stdout.setEncoding('latin1').on('data', (text: string) => { output += text; });
+    const shown = async (text: string): Promise<void> => {
+      for (const end = Date.now() + 5000; !output.includes(text);) {
+        if (Date.now() > end) throw new Error(`No ${text} in: ${JSON.stringify(output)}`);
+        await sleep(10);
+      }
+    };
+    try {
+      const script = 'stty raw -echo; echo ready; dd bs=1 count=4 2>/dev/null | od -An -c | tr -s " "';
+      program.stdin.write(part(Buffer.concat([Buffer.from('S'), ...['24', '80', '/bin/sh', '-c', script].map((x) => part(Buffer.from(x)))])));
+      await shown('ready');
+      program.stdin.write(Buffer.concat(['a', 'b', '\x03', 'c'].map((x) => part(Buffer.from(`I${x}`)))));
+      await shown('a b 003 c');
+    } finally {
+      // The helper hangs up and ends its program when its input ends.
+      program.stdin.end();
+    }
+  });
+
   it('keeps F2 and F9 for the editor', async () => {
     const s = new Shell('sleep 30');
     await s.send({ type: 'function', number: 2 }, { type: 'function', number: 9 }, { type: 'function', number: 3 });
@@ -270,6 +313,36 @@ describe.skipIf(!usable)('shell panel', () => {
     s.screen.stop();
     expect((await s.exit()).status).toBe('*** Stopped (SIGKILL)');
     await s.until('end of all', () => !pids.some(alive));
+  });
+
+  it('Ctrl+C, the size and stop arrive although more is pasted than the program reads', async () => {
+    const paste: InputEvent = { type: 'paste', text: 'x'.repeat(3_000_000) };
+    // Without -icanon the terminal throws away a line that is too long, and nothing has to wait.
+    const script = 'stty -icanon -echo; trap "" HUP; trap "echo got int; stty size" INT; sleep 60 & echo $$ $!; while :; do sleep 0.1; done';
+    const s = new Shell(script);
+    await s.see(/\d+ \d+/);
+    const pids = /(\d+) (\d+)/.exec(s.text)!.slice(1).map(Number);
+    await s.send(paste, paste, paste);
+    [s.rows, s.cols] = [30, 90];
+    s.render();
+    await s.send(control('c'));
+    await s.see(/got int\n30 90/);
+    await s.send(paste, paste, paste);
+    s.screen.stop();
+    // This status comes from the helper. If it did not answer, it would be killed and the programs would stay.
+    expect((await s.exit()).status).toBe('*** Stopped (SIGKILL)');
+    await s.until('end of all', () => !pids.some(alive));
+  });
+
+  it('stop ends a command that ignores the hangup when its shell has ended first', async () => {
+    const s = new Shell('bash');
+    await s.see(/\$$/);
+    await s.enter(`sh -c 'trap "" HUP; echo pid $$; while :; do sleep 1; done'`);
+    await s.see(/^pid \d+/m);
+    const pid = Number(/^pid (\d+)/m.exec(s.text)![1]);
+    s.screen.stop();
+    await s.exit();
+    await s.until('end of the command', () => !alive(pid));
   });
 
   it('nothing stays behind when the editor is killed', async () => {

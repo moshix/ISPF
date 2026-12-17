@@ -32,7 +32,7 @@ function status(app: AppPort, title: string): void {
 /** Keys that were just typed get a moment to take effect before the editor calls itself busy. */
 function answer(id: number, tries = 20): void {
   if (app?.busy && tries > 0) setTimeout(() => answer(id, tries - 1), 50);
-  else notify({ type: 'answer', id, unsaved: app?.hasUnsavedChanges() ?? false, busy: app?.busy ?? false });
+  else notify({ type: 'answer', id, unsaved: app?.hasUnsavedChanges() ?? false, busy: app?.busy ?? false, running: app?.commandRunning ?? false });
 }
 
 /** Many changes in one turn of the event loop give one frame. */

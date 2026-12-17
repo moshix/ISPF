@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds only the terminal version of the editor, for this computer, into dist/.
+# Builds only the terminal version of the editor, for this computer and Linux amd64, into dist/.
 set -euo pipefail
 cd "$(dirname "$0")"
 
@@ -11,14 +11,16 @@ case "${1:-}" in
     cat <<'TEXT'
 Usage: ./build_cmd.sh
 
-Builds the terminal version for this computer into dist/:
+Builds the terminal version into dist/, as single programs that need no Node.js:
 
-  dist/ispf.mjs           the editor
-  dist/native/ispf-rexx   runs REXX macros
-  dist/native/ispf-pty    runs commands and shells in option 6
+  dist/ispf               for this computer
+  dist/linux-amd64/ispf   for Linux amd64
 
-Start it with: node dist/ispf.mjs [file]
-Needs Node.js 22.12 or later and a C compiler. ./build.sh builds the window version.
+Copy the one you need to a folder in your PATH, for example /usr/local/bin.
+It also writes dist/ispf.mjs and dist/native, the same editor for an installed Node.js.
+
+Building needs Node.js 22.12 or later, a C compiler, zig and, the first time, an
+internet connection. ./build.sh builds the window version.
 TEXT
     exit 0 ;;
   *) fail "unknown argument $1 (try --help)" ;;
@@ -28,13 +30,15 @@ command -v node >/dev/null || fail "Node.js is missing (https://nodejs.org)"
 command -v npm >/dev/null || fail "npm is missing"
 node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)' \
   || fail "Node.js 22.12 or later is needed, found $(node --version)"
+command -v zig >/dev/null || fail "zig is missing; it compiles the two small helper programs for Linux (macOS: brew install zig)"
 
-if [ ! -x node_modules/.bin/esbuild ] || [ ! -x node_modules/.bin/tsc ]; then
+if [ ! -x node_modules/.bin/esbuild ] || [ ! -x node_modules/.bin/tsc ] || [ ! -d node_modules/postject ]; then
   npm ci
 fi
 npm run --silent typecheck
 npm run --silent build
+node scripts/standalone.mjs
 
 echo
-echo "$(node dist/ispf.mjs --version) is ready. Start it with: node $PWD/dist/ispf.mjs"
-echo "For a command named ispf, run once: npm link"
+echo "$(dist/ispf --version) is ready. Start it with: $PWD/dist/ispf"
+echo "For Linux amd64, copy dist/linux-amd64/ispf to that computer."

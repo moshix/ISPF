@@ -12,7 +12,7 @@ function colors(lang: HiliteLanguage, ...lines: string[]): string[][] {
 describe('HILITE', () => {
   it('HI takes every language, also under other names', async () => {
     const s = open(['x']);
-    for (const [name, lang] of [['jcl', 'JCL'], ['rexx', 'REXX'], ['c', 'C'], ['go', 'GO'], ['cobol', 'COBOL'], ['pl/i', 'PLI'], ['pli', 'PLI'], ['node.js', 'JS'], ['node', 'JS'], ['js', 'JS']] as const) {
+    for (const [name, lang] of [['jcl', 'JCL'], ['rexx', 'REXX'], ['c', 'C'], ['go', 'GO'], ['cobol', 'COBOL'], ['pl/i', 'PLI'], ['pli', 'PLI'], ['node.js', 'JS'], ['node', 'JS'], ['js', 'JS'], ['html', 'HTML'], ['bash', 'SH'], ['sh', 'SH']] as const) {
       await cmd(s, `hi ${name}`);
       expect([name, s.message?.short, s.language]).toEqual([name, undefined, lang]);
     }
@@ -25,7 +25,7 @@ describe('HILITE', () => {
   it('finds the language by file type or first line', () => {
     const first = (type: string, text: string): string => detectLanguage(type, open([text]).store.lines);
     expect(['go', 'PLI', 'mjs', 'ts', 'c', 'cbl', 'jcl', 'rexx'].map((t) => first(t, 'x'))).toEqual(['GO', 'PLI', 'JS', 'JS', 'C', 'COBOL', 'JCL', 'REXX']);
-    expect([first('', '#!/usr/bin/env node'), first('', 'package main'), first('', 'HELLO: PROC OPTIONS(MAIN);'), first('', '//A JOB 1')]).toEqual(['JS', 'GO', 'PLI', 'JCL']);
+    expect([first('', '#!/usr/bin/env node'), first('', 'package main'), first('', 'HELLO: PROC OPTIONS(MAIN);'), first('', '//A JOB 1'), first('', '<!doctype html>'), first('htm', 'x'), first('sh', 'x'), first('', '#!/bin/bash -e')]).toEqual(['JS', 'GO', 'PLI', 'JCL', 'HTML', 'HTML', 'SH', 'SH']);
   });
   it('Go', () => {
     expect(colors('GO', 'func f() { s := `a', 'if "x" ` } // end', "r := '\\''")).toEqual([
@@ -49,9 +49,60 @@ describe('HILITE', () => {
     expect(colors('JCL', '//* note', "//A EXEC PGM=X,PARM='DD'", 'DD data')).toEqual([['//* note:turquoise'], ['/:yellow', '/:yellow', 'EXEC:red', '=:yellow', '=:yellow', "'DD':white"], []]);
     expect(colors('REXX', '/* a /* b */ c */ say 1')).toEqual([['/* a /* b */ c */:turquoise', 'say:red']]);
   });
+  it('HTML, with tags, comments and values over several lines', () => {
+    expect(colors('HTML', '<!DOCTYPE html>', `<a href="x>y" id=b checked>it's 1 < 2 &amp; R&D</a><br/>`)).toEqual([
+      ['<!DOCTYPE:red', 'html:pink', '>:red'],
+      ['<a:red', 'href:pink', '=:yellow', '":white', 'x>y":white', 'id:pink', '=:yellow', 'b:white', 'checked:pink', '>:red', '&amp;:pink', '</a:red', '>:red', '<br:red', '/:red', '>:red'],
+    ]);
+    expect(colors('HTML', 'a <!-- <b>', 'if --> <p', 'title="one', "it's\">if</p>")).toEqual([
+      ['<!--:turquoise', ' <b>:turquoise'], ['if -->:turquoise', '<p:red'], ['title:pink', '=:yellow', '":white', 'one:white'],
+      ["it's\":white", '>:red', '</p:red', '>:red'],
+    ]);
+  });
+  it('HTML with scripts and styles', () => {
+    expect(colors('HTML', '<script', 'type="module">let a = `x', '<b>` /* c', '</b> */ return 1</SCRIPT>if')).toEqual([
+      ['<script:red'], ['type:pink', '=:yellow', '":white', 'module":white', '>:red', 'let:red', '=:yellow', '`x:white'],
+      ['<b>`:white', '/* c:turquoise'], ['</b> */:turquoise', 'return:red', '</SCRIPT:red', '>:red'],
+    ]);
+    expect(colors('HTML', '<style>@media x { a: "b" } /* one', 'two */ p {}</style><i>')).toEqual([
+      ['<style:red', '>:red', '@media:red', '{:yellow', '::yellow', '"b":white', '}:yellow', '/*:turquoise', ' one:turquoise'],
+      ['two */:turquoise', '{:yellow', '}:yellow', '</style:red', '>:red', '<i:red', '>:red'],
+    ]);
+    expect(colors('HTML', '<script src="a.js"></script>let')).toEqual([['<script:red', 'src:pink', '=:yellow', '":white', 'a.js":white', '>:red', '</script:red', '>:red']]);
+  });
+  it('shell scripts', () => {
+    expect(colors('SH', '#!/bin/sh', 'if [ "$a" = \'b\' ]; then echo if; fi # x', 'for f in *.c; do x#y ${f%.c} $?; done')).toEqual([
+      ['#!/bin/sh:turquoise'],
+      ['if:red', '[:yellow', '":white', '$a:pink', '":white', '=:yellow', "':white", "b':white", ']:yellow', ';:yellow', 'then:red', 'echo:red', ';:yellow', 'fi:red', '# x:turquoise'],
+      ['for:red', 'in:red', ';:yellow', 'do:red', '${f%.c}:pink', '$?:pink', ';:yellow', 'done:red'],
+    ]);
+    expect(colors('SH', 'x="one \\" $y', 'two"; echo \'a', "b' $((1 << n)) && exit", 'LANG=C exec cat <<< $a')).toEqual([
+      ['":white', 'one \\" :white', '$y:pink'], ['two:white', '":white', ';:yellow', 'echo:red', "':white", 'a:white'],
+      ["b':white", '<:yellow', '<:yellow', '&:yellow', '&:yellow', 'exit:red'], ['exec:red', '<<<:yellow', '$a:pink'],
+    ]);
+  });
+  it('here-documents in shell scripts', () => {
+    expect(colors('SH', "cat <<-'END' | sort", 'if # no', ' END', '\tEND', 'if a; then')).toEqual([
+      ["<<-:yellow", "'END':white", '|:yellow'], ['if # no:white'], [' END:white'], ['\tEND:white'], ['if:red', ';:yellow', 'then:red'],
+    ]);
+    expect(colors('SH', 'cat <<EOF', '\tEOF', 'EOF', 'fi')).toEqual([['<<:yellow', 'EOF:white'], ['\tEOF:white'], ['EOF:white'], ['fi:red']]);
+  });
   it('is quick on long odd lines', () => {
     const start = performance.now();
-    for (const lang of ['JS', 'GO', 'PLI', 'C'] as const) colors(lang, '/'.repeat(50_000), '/['.repeat(20_000), '= /a'.repeat(20_000), '`'.repeat(50_001));
+    // The second group is just short enough to get colors.
+    for (const lang of ['JS', 'GO', 'PLI', 'C'] as const) {
+      colors(lang, '/'.repeat(50_000), '/['.repeat(20_000), '= /a'.repeat(20_000), '`'.repeat(50_001));
+      colors(lang, '/'.repeat(10_000), '/['.repeat(5000), '= /a'.repeat(2500), '`'.repeat(9999), '= /['.repeat(2500));
+    }
+    colors('HTML', '<'.repeat(10_000), '&a'.repeat(5000), '<a '.repeat(3333), '<!--'.repeat(2500), '-->' + '<script>'.repeat(1200), '</script><style>' + '/*'.repeat(4900), '</style>' + '<script></script>'.repeat(580));
+    colors('SH', '$'.repeat(10_000), '"$'.repeat(4999), '(('.repeat(5000), '${'.repeat(5000), '\\'.repeat(9999), '<<'.repeat(5000), '#a'.repeat(5000));
     expect(performance.now() - start).toBeLessThan(1500);
+  });
+  it('leaves very long lines without colors', () => {
+    // As one regular expression this would need more stack than there is.
+    const long = `x = /${'a'.repeat(20_000_000)}/`;
+    expect(colors('JS', long, 'return 1')).toEqual([[], ['return:red']]);
+    expect(colors('JS', '/* open', long, 'end */ return')).toEqual([['/* open:turquoise'], [], ['end */:turquoise', 'return:red']]);
+    expect(open([long], undefined, 'JS').render().rows).toBe(24);
   });
 });

@@ -104,6 +104,20 @@ export async function listFolder(path: string): Promise<FileEntry[]> {
   return entries.filter((e) => e !== undefined).sort((a, b) => a.name.localeCompare(b.name));
 }
 
+const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+/** Columns of the longest date and time: 17/September/2026 08:05. */
+export const TIME_WIDTH = 23;
+
+/**
+ * A local date and time such as 28/June/2026 08:05. With the name of the month, nobody can
+ * take the day for the month. The times line up below each other.
+ */
+export function showTime(t: Date): string {
+  const two = (n: number): string => String(n).padStart(2, '0');
+  const date = `${two(t.getDate())}/${MONTHS[t.getMonth()]}/${t.getFullYear()}`;
+  return `${date.padEnd(TIME_WIDTH - 6)} ${two(t.getHours())}:${two(t.getMinutes())}`;
+}
+
 /** Turns an ISPF name pattern (* for any text, % for one character) into a matcher. */
 export function patternMatcher(pattern: string): (name: string) => boolean {
   const body = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*+/g, '.*').replace(/[%?]/g, '.');

@@ -2,8 +2,8 @@ import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { constants, platform } from 'node:os';
 import { basename, dirname, join } from 'node:path';
-import { Terminal, type IBufferCell, type IMarker } from '@xterm/headless';
-import { Grid, type Color, type InputEvent, type Message, type NamedKey, type ScreenFrame, type Style } from '@ispf/core';
+import { Terminal, type IBufferCell, type IMarker, type IUnicodeVersionProvider } from '@xterm/headless';
+import { Grid, codePointWidth, glyph, keepStart, textColumns, type Color, type InputEvent, type Message, type NamedKey, type ScreenFrame, type Style } from '@ispf/core';
 import type { Navigator, Screen } from './screen.ts';
 
 export interface ShellResult {
@@ -123,6 +123,35 @@ const COLORS: readonly Color[] = ['white', 'blue', 'green', 'red', 'yellow', 'pi
 const STYLES = new Map(COLORS.flatMap((fg) => [false, true].map((reverse): [string, Style] => [`${fg}${reverse}`, { fg, reverse }])));
 
 /**
+ * The content of a cell in the width that the emulator gave it. Programs count columns
+ * by that width, so a character that the grid would draw wider must not be used as it is.
+ */
+function cellGlyph(text: string, width: 1 | 2): { text: string; width: 1 | 2 } {
+  const shown = glyph(text);
+  if (shown.width === width) return shown;
+  // A narrow symbol with the wish for a colored picture: without the wish it is narrow again.
+  const simple = glyph(text.replaceAll('\ufe0f', ''));
+  if (simple.width === width) return simple;
+  return { text: '▯', width };
+}
+
+/**
+ * Width of characters by the same table as the rest of the screen. The emulator's own one
+ * is older than most emoji. As in other terminals every code point counts by itself, because
+ * that is how programs such as editors count; so an emoji family is shown as its members.
+ */
+const UNICODE: IUnicodeVersionProvider = {
+  version: 'ispf',
+  wcwidth: (code) => codePointWidth(code),
+  // One number as the emulator packs it: bit 0 joins the cell before, bits 1 and 2 are the width.
+  charProperties(code, preceding) {
+    const width = codePointWidth(code);
+    const before = preceding & 6;
+    return width === 0 && before ? before | 1 : width << 1;
+  },
+};
+
+/**
  * A frame has one color for each cell, and reversed text takes it as background. So a
  * cell with a background of its own is shown reversed in that color.
  */
@@ -216,6 +245,8 @@ export class ShellScreen implements Screen {
   private constructor(private readonly options: ShellOptions, private readonly nav: Navigator, lines?: readonly string[]) {
     this.heading = options.command.trim();
     const { terminal } = this;
+    terminal.unicode.register(UNICODE);
+    terminal.unicode.activeVersion = UNICODE.version;
     // Answers to questions of the program, such as the cursor position.
     terminal.onData((data) => this.send('I', data));
     terminal.buffer.onBufferChange((buffer) => {
@@ -425,16 +456,17 @@ export class ShellScreen implements Screen {
         cell = line.getCell(col, cell);
         if (!cell) break;
         const at = index * cols + col;
-        const selected = marked !== undefined && at >= marked.from && at <= marked.to;
-        // The first unit is enough: Grid shows a placeholder for characters that need more.
-        // The second half of a wide character has no text of its own.
-        const text = cell.isInvisible() ? ' ' : cell.getChars().charAt(0) || ' ';
-        g.put(row, col, text, cellStyle(cell, selected));
+        const width = cell.getWidth();
+        // The second half of a wide character was drawn together with the first one.
+        if (width === 0 && col > 0) continue;
+        const selected = marked !== undefined && at + Math.max(0, width - 1) >= marked.from && at <= marked.to;
+        const text = cell.isInvisible() ? ' ' : cell.getChars() || ' ';
+        g.cell(row, col, cellGlyph(text, width === 2 ? 2 : 1), cellStyle(cell, selected));
       }
     }
     if (this.message) {
-      const text = ` ${this.message.short.slice(0, 36)} `;
-      g.put(0, cols - text.length, text, { fg: 'white', reverse: true });
+      const text = ` ${keepStart(this.message.short, 36)} `;
+      g.put(0, cols - textColumns(text), text, { fg: 'white', reverse: true });
     }
     const cursor = { row: buffer.baseY + buffer.cursorY - buffer.viewportY, col: buffer.cursorX };
     return { ...g.frame(cursor, `${this.heading} - ISPF`, { insertMode: false, alarm: this.message?.severity === 'error' }), rawKeys: this.running };
@@ -484,7 +516,9 @@ export class ShellScreen implements Screen {
     const last = Math.floor(cells.to / cols);
     for (let i = Math.floor(cells.from / cols); i <= last; i++) {
       const wrapped = i < last && buffer.active.getLine(i + 1)?.isWrapped;
-      const start = Math.max(0, cells.from - i * cols);
+      let start = Math.max(0, cells.from - i * cols);
+      // A selection that starts on the second half of a wide character includes all of it.
+      if (start > 0 && buffer.active.getLine(i)?.getCell(start)?.getWidth() === 0) start--;
       const part = buffer.active.getLine(i)?.translateToString(false, start, Math.min(cols, cells.to - i * cols + 1)) ?? '';
       text += wrapped ? part : `${part.trimEnd()}${i < last ? '\n' : ''}`;
     }

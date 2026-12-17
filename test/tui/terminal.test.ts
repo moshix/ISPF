@@ -44,6 +44,20 @@ describe.skipIf(!usable)('terminal session', () => {
     expect(r.restored).toBe(true);
   });
 
+  test('without an alternate screen the prompt goes below the last panel', async () => {
+    const { output } = await play([...READY, ['send', '\x1bOR'], ['status', 5]]);
+    const after = async (text: string): Promise<{ row: number; line: string }> => {
+      const term = new Terminal({ rows: 24, cols: 80, allowProposedApi: true });
+      await new Promise<void>((done) => { term.write(`$ ispf\r\n${text}[prompt]`, done); });
+      const { active } = term.buffer;
+      return { row: active.cursorY, line: active.getLine(active.baseY + active.cursorY)?.translateToString(true) ?? '' };
+    };
+    // GNU screen ignores the request for the alternate screen.
+    expect(await after(output.replace(/\x1b\[\?1049[hl]/g, ''))).toEqual({ row: 23, line: '[prompt]' });
+    // Elsewhere the prompt comes back to where the editor was started.
+    expect(await after(output)).toEqual({ row: 1, line: '[prompt]' });
+  });
+
   test('the process ends when the terminal disappears', async () => {
     expect((await play([...READY, ['close', null], ['status', 5]])).statuses[0]).toMatch(/^exit /);
   });

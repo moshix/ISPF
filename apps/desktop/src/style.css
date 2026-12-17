@@ -15,6 +15,8 @@ body { cursor: text; user-select: none; -webkit-user-select: none; }
 #screen { position: absolute; }
 .row { position: absolute; left: 0; right: 0; white-space: pre; overflow: hidden; contain: strict; }
 .row span { position: absolute; top: 0; bottom: 0; overflow: hidden; }
+/* One character from another font: in the middle of its columns, without the spacing between letters. */
+.row span.alone { text-align: center; letter-spacing: 0; }
 
 /* Blending with white keeps the cursor and the character under it visible in every theme. */
 #cursor { position: absolute; background: #fff; mix-blend-mode: difference; pointer-events: none; animation: blink 1.1s steps(1) infinite; }

@@ -1,4 +1,4 @@
-import type { InputEvent, NamedKey, ScreenFrame, Theme } from '@ispf/core';
+import type { InputEvent, NamedKey, Run, ScreenFrame, Theme } from '@ispf/core';
 import type { Shown } from './shown.ts';
 import { isCount, isOpenRequest, isRecord, type OpenRequest } from './request.ts';
 
@@ -18,7 +18,7 @@ export type EngineCommand =
 /** Editor process -> main process. */
 export type EngineNotice =
   | { readonly type: 'status'; readonly title: string; readonly unsaved: boolean; readonly busy: boolean; readonly shown: Shown }
-  | { readonly type: 'answer'; readonly id: number; readonly unsaved: boolean; readonly busy: boolean }
+  | { readonly type: 'answer'; readonly id: number; readonly unsaved: boolean; readonly busy: boolean; readonly running: boolean }
   | { readonly type: 'beep' }
   | { readonly type: 'exit' }
   | { readonly type: 'stopped' }
@@ -87,7 +87,7 @@ export function isEngineNotice(v: unknown): v is EngineNotice {
   if (!isRecord(v)) return false;
   switch (v['type']) {
     case 'status': return typeof v['title'] === 'string' && typeof v['unsaved'] === 'boolean' && typeof v['busy'] === 'boolean' && isShown(v['shown']);
-    case 'answer': return isCount(v['id']) && typeof v['unsaved'] === 'boolean' && typeof v['busy'] === 'boolean';
+    case 'answer': return isCount(v['id']) && ['unsaved', 'busy', 'running'].every((k) => typeof v[k] === 'boolean');
     case 'failed': return typeof v['message'] === 'string';
     case 'readClipboard': return isCount(v['id']);
     case 'writeClipboard': return isCount(v['id']) && typeof v['text'] === 'string';
@@ -96,10 +96,19 @@ export function isEngineNotice(v: unknown): v is EngineNotice {
   }
 }
 
+/** The empty second half of a wide character must follow its first half. */
+function isRun(v: unknown): v is Run {
+  if (!isRecord(v) || typeof v['text'] !== 'string' || typeof v['fg'] !== 'string') return false;
+  const cells: unknown = v['cells'];
+  return cells === undefined
+    || (Array.isArray(cells) && cells.every((c, i) => typeof c === 'string' && (c !== '' || (i > 0 && cells[i - 1] !== ''))));
+}
+
 export function isFrameMessage(v: unknown): v is FrameMessage {
   if (!isRecord(v) || typeof v['fixed'] !== 'boolean') return false;
   const frame = v['frame'];
   const theme = v['theme'];
-  return isRecord(frame) && isSize(frame['rows']) && isSize(frame['cols']) && Array.isArray(frame['lines']) && isRecord(frame['cursor'])
+  return isRecord(frame) && isSize(frame['rows']) && isSize(frame['cols']) && Array.isArray(frame['lines'])
+    && frame['lines'].every((runs) => Array.isArray(runs) && runs.every(isRun)) && isRecord(frame['cursor'])
     && isRecord(theme) && typeof theme['id'] === 'string' && typeof theme['background'] === 'string' && isRecord(theme['colors']);
 }

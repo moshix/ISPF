@@ -1,4 +1,5 @@
 export * from './frame.ts';
+export * from './width.ts';
 export * from './store.ts';
 export * from './search.ts';
 export * from './text.ts';

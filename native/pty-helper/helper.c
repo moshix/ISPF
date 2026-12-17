@@ -19,7 +19,9 @@
  *
  * The end of standard input means that the editor is gone: the program is hung up
  * and killed. Output waits when the editor does not read it, so a flood of output
- * stops the program and does not fill the memory. Input is still taken then.
+ * stops the program and does not fill the memory. Messages of the editor are always
+ * read, so that Ctrl+C, a new size and the stop arrive although the program does not
+ * read its input. Input that comes while too much is waiting is dropped instead.
  */
 #ifdef _WIN32
 #undef _WIN32_WINNT
@@ -36,6 +38,9 @@
 #define MAX_MESSAGE (64u * 1024 * 1024)
 #define CHUNK 65536
 #define GRACE_MS 1000
+/* With this much waiting for the program, more input is dropped. Whole messages count,
+   so that one large paste is never cut; the queue stays below this plus MAX_MESSAGE. */
+#define MAX_INPUT_QUEUE (4 * 1024 * 1024)
 
 static void *checked(void *p) {
   if (!p) exit(70);
@@ -51,6 +56,26 @@ static void put_head(char *head, char type, size_t length) {
   for (int i = 0; i < 4; i++) head[i] = (char)((n >> (8 * i)) & 0xff);
   head[4] = type;
 }
+
+/* Bytes waiting to be written, from `at` to `length`. */
+typedef struct { char *data; size_t length, at, capacity; } Queue;
+
+static void append(Queue *q, const char *data, size_t length) {
+  if (q->at == q->length) q->at = q->length = 0;
+  if (q->length + length > q->capacity) {
+    memmove(q->data, q->data + q->at, q->length - q->at);
+    q->length -= q->at;
+    q->at = 0;
+    if (q->length + length > q->capacity) {
+      q->capacity = (q->length + length) * 2;
+      q->data = checked(realloc(q->data, q->capacity));
+    }
+  }
+  memcpy(q->data + q->length, data, length);
+  q->length += length;
+}
+
+static size_t waiting(const Queue *q) { return q->length - q->at; }
 
 typedef struct { char *data; size_t length, at; } Reader;
 
@@ -91,7 +116,9 @@ static CloseConsole close_console;
 #define PSEUDOCONSOLE_ATTRIBUTE 0x00020016
 
 static HANDLE std_in, std_out, to_program, from_program, stop_event;
-static CRITICAL_SECTION console_lock;
+static CRITICAL_SECTION console_lock, input_lock;
+static HANDLE input_event;
+static Queue input;
 static Console console;
 
 static int read_all(char *data, size_t length) {
@@ -144,13 +171,36 @@ static COORD size_of(int rows, int cols) {
   return size;
 }
 
+/* Writes the input in a thread of its own, because the write waits when the console does
+   not take more, and the size and the stop must still arrive then. */
+static DWORD WINAPI write_program(void *unused) {
+  static char data[CHUNK];
+  for (;;) {
+    EnterCriticalSection(&input_lock);
+    size_t n = waiting(&input) < sizeof data ? waiting(&input) : sizeof data;
+    if (n) memcpy(data, input.data + input.at, n);
+    input.at += n;
+    LeaveCriticalSection(&input_lock);
+    if (!n) WaitForSingleObject(input_event, INFINITE);
+    else if (!write_all(to_program, data, n)) return 0;
+  }
+}
+
+static void take_input(const char *data, size_t length) {
+  EnterCriticalSection(&input_lock);
+  /* The console itself makes a signal of Ctrl+C, so that one is never dropped. */
+  if (waiting(&input) < MAX_INPUT_QUEUE || (length == 1 && data[0] == 3)) append(&input, data, length);
+  LeaveCriticalSection(&input_lock);
+  SetEvent(input_event);
+}
+
 static DWORD WINAPI read_editor(void *unused) {
   char type;
   size_t length;
   char *data;
   while ((data = receive(&type, &length)) != NULL) {
     const unsigned char *body = (const unsigned char *)data + 1;
-    if (type == 'I') write_all(to_program, (const char *)body, length);
+    if (type == 'I') take_input((const char *)body, length);
     if (type == 'R' && length == 4) {
       EnterCriticalSection(&console_lock);
       if (console) resize_console(console, size_of(body[0] | body[1] << 8, body[2] | body[3] << 8));
@@ -189,6 +239,8 @@ int main(void) {
   SetHandleInformation(std_in, HANDLE_FLAG_INHERIT, 0);
   SetHandleInformation(std_out, HANDLE_FLAG_INHERIT, 0);
   InitializeCriticalSection(&console_lock);
+  InitializeCriticalSection(&input_lock);
+  input_event = CreateEventW(NULL, FALSE, FALSE, NULL);
 
   char type;
   size_t length;
@@ -242,6 +294,7 @@ int main(void) {
 
   stop_event = CreateEventW(NULL, TRUE, FALSE, NULL);
   CreateThread(NULL, 0, read_editor, NULL, 0, NULL);
+  CreateThread(NULL, 0, write_program, NULL, 0, NULL);
   HANDLE output = CreateThread(NULL, 0, read_program, NULL, 0, NULL);
 
   HANDLE ends[2] = { process.hProcess, stop_event };
@@ -282,31 +335,10 @@ int main(void) {
 /* The kernel keeps far less than this. More output comes from a program that was
    left in the background and may never stop. */
 #define AFTER_END_LIMIT (1024 * 1024)
-#define MAX_INPUT_QUEUE (4 * 1024 * 1024)
-
-/* Bytes waiting to be written, from `at` to `length`. */
-typedef struct { char *data; size_t length, at, capacity; } Queue;
 
 static int in_fd, out_fd, master = -1, child_pipe[2];
 static pid_t child;
 static Queue to_editor, to_program;
-
-static void append(Queue *q, const char *data, size_t length) {
-  if (q->at == q->length) q->at = q->length = 0;
-  if (q->length + length > q->capacity) {
-    memmove(q->data, q->data + q->at, q->length - q->at);
-    q->length -= q->at;
-    q->at = 0;
-    if (q->length + length > q->capacity) {
-      q->capacity = (q->length + length) * 2;
-      q->data = checked(realloc(q->data, q->capacity));
-    }
-  }
-  memcpy(q->data + q->length, data, length);
-  q->length += length;
-}
-
-static size_t waiting(const Queue *q) { return q->length - q->at; }
 
 /* Writes what fits now. Returns 0 when the other side is gone. */
 static int flush_queue(Queue *q, int fd) {
@@ -413,23 +445,60 @@ static void start_program(char *body, size_t length) {
   if (n == (ssize_t)sizeof error) fail(arguments[0], error);
 }
 
+/* The process group in the foreground when the program was hung up. Afterwards the
+   terminal does not tell it any more when the shell has ended before its command. */
+static pid_t hung_group;
+
+static void signal_group(pid_t group, int signal_number) {
+  if (group > 1 && group != child) kill(-group, signal_number);
+}
+
 /* Sends a signal to the program's process group and to the one in the foreground,
    which is another one when an interactive shell runs a command. */
 static void signal_all(int signal_number) {
   pid_t front = master >= 0 ? tcgetpgrp(master) : -1;
   kill(-child, signal_number);
-  if (front > 1 && front != child) kill(-front, signal_number);
+  signal_group(front, signal_number);
+  if (front != hung_group) signal_group(hung_group, signal_number);
+}
+
+static void hang_up(void) {
+  hung_group = master >= 0 ? tcgetpgrp(master) : -1;
+  signal_all(SIGHUP);
+  signal_all(SIGCONT);
+}
+
+static int groups_ended(void) {
+  return kill(-child, 0) < 0 && (hung_group <= 1 || kill(-hung_group, 0) < 0);
+}
+
+/* The signal that the terminal makes of a key now, or 0. In raw mode there is none. */
+static int signal_of_key(char key) {
+  struct termios modes;
+  if (tcgetattr(master, &modes) || !(modes.c_lflag & ISIG) || (cc_t)key == (cc_t)_POSIX_VDISABLE) return 0;
+  if ((cc_t)key == modes.c_cc[VINTR]) return SIGINT;
+  if ((cc_t)key == modes.c_cc[VQUIT]) return SIGQUIT;
+  return (cc_t)key == modes.c_cc[VSUSP] ? SIGTSTP : 0;
 }
 
 static void take_input(const char *data, size_t length) {
-  /* Ctrl+C must work although the program does not read a large paste before it. */
-  if (length == 1 && data[0] == 3 && waiting(&to_program)) {
-    struct termios modes;
-    to_program.at = to_program.length = 0;
-    pid_t front = tcgetpgrp(master);
-    if (front > 1 && tcgetattr(master, &modes) == 0 && (modes.c_lflag & ISIG)) { kill(-front, SIGINT); return; }
+  if (length == 1 && waiting(&to_program)) {
+    /* Keys that came in the same read as this one are still in the queue, although
+       the terminal has room for them. They go first, as if typed one by one. */
+    flush_queue(&to_program, master);
+    /* What is left does not fit: the program does not read, for example a large paste.
+       Ctrl+C must work then too, so it skips the queue, but only where the terminal
+       itself would make a signal of it and drop the input. In raw mode it is a key
+       like any other, and the input before it must stay. */
+    int signal_number = waiting(&to_program) ? signal_of_key(data[0]) : 0;
+    pid_t front = signal_number ? tcgetpgrp(master) : -1;
+    if (front > 1) {
+      to_program.at = to_program.length = 0;
+      kill(-front, signal_number);
+      return;
+    }
   }
-  append(&to_program, data, length);
+  if (waiting(&to_program) < MAX_INPUT_QUEUE) append(&to_program, data, length);
 }
 
 int main(int argc, char **argv) {
@@ -465,8 +534,7 @@ int main(int argc, char **argv) {
       to_editor.at = to_editor.length = 0;
       if (!stop_at) {
         stop_at = now;
-        signal_all(SIGHUP);
-        signal_all(SIGCONT);
+        hang_up();
       }
     }
     /* Programs get a moment to clean up after the hangup. */
@@ -476,12 +544,12 @@ int main(int argc, char **argv) {
     }
     if (ended) {
       int quiet = now - ended_at >= QUIET_MS && !waiting(&to_editor);
-      int group_ended = !stop_at || killed || kill(-child, 0) < 0;
+      int group_ended = !stop_at || killed || groups_ended();
       if ((output_ended || quiet || after_end > AFTER_END_LIMIT) && group_ended) break;
     }
 
     struct pollfd fds[4] = {
-      { in_fd, (short)(!editor_gone && waiting(&to_program) < MAX_INPUT_QUEUE ? POLLIN : 0), 0 },
+      { in_fd, (short)(!editor_gone ? POLLIN : 0), 0 },
       { out_fd, (short)(waiting(&to_editor) ? POLLOUT : 0), 0 },
       { child_pipe[0], POLLIN, 0 },
       { master, 0, 0 },
@@ -514,7 +582,11 @@ int main(int argc, char **argv) {
       while (waiting(&from_editor) >= 4) {
         char *message = from_editor.data + from_editor.at;
         size_t length = number_at((unsigned char *)message);
-        if (!length || length > MAX_MESSAGE) exit(72);
+        if (!length || length > MAX_MESSAGE) {
+          /* Not the protocol. The program must not stay behind, so it is ended first. */
+          editor_gone = 1;
+          break;
+        }
         if (waiting(&from_editor) < 4 + length) break;
         char type = message[4];
         char *body = message + 5;
@@ -529,8 +601,7 @@ int main(int argc, char **argv) {
         }
         if (type == 'X' && !stop_at) {
           stop_at = now_ms();
-          signal_all(SIGHUP);
-          signal_all(SIGCONT);
+          hang_up();
         }
       }
     }

@@ -1,7 +1,7 @@
 import { mkdir, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
-import { CommandError, EditSession, type EditHost, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
-import { encode, loadFile, sameFile, saveFile, type Fingerprint, type FoundRecovery, type LoadedFile, type StateStore, type Target } from '@ispf/files';
+import { CommandError, EditSession, closeSession, keepEnd, type EditHost, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { encode, loadFile, sameFile, saveFile, showTime, type Fingerprint, type FoundRecovery, type LoadedFile, type StateStore, type Target } from '@ispf/files';
 import type { OpenOptions } from './contract.ts';
 import type { Navigator, Screen } from './screen.ts';
 
@@ -20,6 +20,8 @@ export interface EditServices {
   clipboardWrite(text: string): Promise<void>;
   runMacro(s: EditSession, name: string, args: string): Promise<number | undefined>;
   closed(screen: EditScreen): Promise<void>;
+  /** Shows the panel that asks about unsaved changes. `jump` is where the user wanted to go. */
+  confirmLeave(screen: EditScreen, jump: string | undefined): void;
 }
 
 const RECOVERY_DELAY_MS = 1500;
@@ -49,7 +51,7 @@ export class EditScreen implements Screen {
   get heading(): string {
     const { name } = this.target;
     // The end of a long path tells more than its start.
-    return `${this.session.readOnly ? 'BROWSE' : 'EDIT'} - ${name.length > 50 ? `...${name.slice(-47)}` : name}`;
+    return `${this.session.readOnly ? 'BROWSE' : 'EDIT'} - ${keepEnd(name, 50)}`;
   }
 
   get message(): Message | undefined {
@@ -94,8 +96,8 @@ export class EditScreen implements Screen {
     const file = await stat(this.target.path).catch(() => undefined);
     const more = this.found.length > 1 ? ` (${this.found.length} versions)` : '';
     if (first.alive) this.session.setMessage('File may be in use', `Another editor (process ${first.pid}) has unsaved changes of this file. Saving here can conflict.`, 'warning');
-    else if (file && file.mtime > when) this.session.setMessage('Old recovery data found', `OLDER than the file: ${when.toLocaleString()}${more}. RECOVER or RECOVER DELETE`, 'warning');
-    else this.session.setMessage('Recovery data found', `Unsaved changes of ${when.toLocaleString()}${more}. RECOVER or RECOVER DELETE`, 'warning');
+    else if (file && file.mtime > when) this.session.setMessage('Old recovery data found', `OLDER than the file: ${showTime(when).replace(/ +/, ' ')}${more}. RECOVER or RECOVER DELETE`, 'warning');
+    else this.session.setMessage('Recovery data found', `Unsaved changes of ${showTime(when).replace(/ +/, ' ')}${more}. RECOVER or RECOVER DELETE`, 'warning');
     this.session.showLong = true;
   }
 
@@ -151,6 +153,11 @@ export class EditScreen implements Screen {
       clipboardList: () => [...clipboards].filter(([, l]) => l.length).map(([n, l]) => `${n} (${l.length})`),
       runMacro: (s, name, args) => services.runMacro(s, name, args),
       command: (_s, verb, args) => this.command(verb, args),
+      confirmLeave: () => {
+        if (!state.settings.confirmLeave) return false;
+        services.confirmLeave(this, this.jump);
+        return true;
+      },
       loadProfile: (name) => state.loadProfile(name),
       saveProfile: (p) => {
         if (!target.path) return;
@@ -207,13 +214,27 @@ export class EditScreen implements Screen {
       return;
     }
     await this.session.handle(event, nav.keyCommand);
-    if (this.session.closed) {
-      clearTimeout(this.timer);
-      if (this.target.path && !this.session.readOnly) this.services.state.clearRecovery(this.target.path);
-      await this.services.closed(this);
+    if (this.session.closed) { await this.finish(); return; }
+    this.scheduleRecovery();
+  }
+
+  private async finish(): Promise<void> {
+    clearTimeout(this.timer);
+    if (this.target.path && !this.session.readOnly) this.services.state.clearRecovery(this.target.path);
+    await this.services.closed(this);
+  }
+
+  /** Leaves with or without saving, and then goes where the user wanted to go. When saving fails the session stays. */
+  async leave(save: boolean, jump: string | undefined): Promise<void> {
+    try {
+      if (save) await this.session.save();
+    } catch (e) {
+      this.session.report(e);
       return;
     }
-    this.scheduleRecovery();
+    closeSession(this.session, save ? 'saved' : 'cancelled');
+    this.jump = jump;
+    await this.finish();
   }
 
   get dirty(): boolean {

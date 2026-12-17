@@ -50,6 +50,10 @@ playwright-report/
 *.p8
 *.cer
 *.mobileprovision
+# The OpenAI API key and the AI conversations. They belong in ~/.config/ispf, never here.
+openapi.key*
+openai.key*
+.config/
 
 # Claude and other local AI tool files
 .claude/

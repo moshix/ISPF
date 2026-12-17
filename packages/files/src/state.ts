@@ -13,6 +13,8 @@ export interface Settings {
   keys: Record<string, string>;
   enterMode: 'ispf' | 'newline';
   insertMode: boolean;
+  /** Ask what to do with unsaved changes when the user leaves a file. Otherwise AUTOSAVE decides. */
+  confirmLeave: boolean;
   pad: string;
   delimiter: string;
   libraryRoot: string;
@@ -63,7 +65,7 @@ export class StateStore {
 
   constructor(readonly folder = stateFolder()) {
     const defaults: Settings = {
-      screen: 'ADAPT', theme: 'CLASSIC', pfKeys: 24, keys: {}, enterMode: 'ispf', insertMode: true, pad: ' ', delimiter: ';',
+      screen: 'ADAPT', theme: 'CLASSIC', pfKeys: 24, keys: {}, enterMode: 'ispf', insertMode: true, confirmLeave: true, pad: ' ', delimiter: ';',
       libraryRoot: join(homedir(), 'ispf-data'), extensions: {}, rexxEngine: 'regina', rexxPath: '',
       macroFolders: [join(folder, 'macros')], fields: {},
     };

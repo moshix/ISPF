@@ -15,6 +15,10 @@ const GO = words('break case chan const continue default defer else fallthrough 
 const JS = words('abstract any as async await boolean break case catch class const continue debugger declare default delete do else enum export extends false finally for from function get if implements import in infer instanceof interface keyof let namespace new null number object of private protected public readonly require return satisfies set static string super switch this throw true try type typeof undefined unknown var void while with yield');
 const PLI = words('ALLOC ALLOCATE ALIGNED AREA ATTACH AUTO AUTOMATIC BASED BEGIN BIN BINARY BIT BUILTIN BY CALL CHAR CHARACTER CLOSE CONDITION CONTROLLED CTL DATA DCL DEC DECIMAL DECLARE DEFAULT DEFINED DELAY DELETE DESCRIPTORS DIRECT DISPLAY DO EDIT ELSE END ENDFILE ENDPAGE ENTRY ENV ENVIRONMENT ERROR EXIT EXTERNAL EXT FETCH FILE FIXED FIXEDOVERFLOW FLOAT FLUSH FOREVER FORMAT FREE FROM GET GO GOTO IF IN INCLUDE INIT INITIAL INPUT INTERNAL INTO ITERATE KEY KEYED KEYFROM KEYTO LABEL LEAVE LIKE LINE LIST LOCATE MAIN NOPRINT NULL OFFSET ON OPEN OPTIONS ORDINAL OTHER OTHERWISE OUTPUT OVERFLOW PACKAGE PAGE PIC PICTURE POINTER PRINT PROC PROCEDURE PROCESS PTR PUT READ RECORD RECURSIVE REFER RELEASE REPEAT RETURN RETURNS REVERT REWRITE SELECT SEQUENTIAL SET SIGNAL SKIP STATIC STOP STREAM STRING STRUCTURE SUBSCRIPTRANGE SYSIN SYSPRINT SYSTEM THEN TO UNALIGNED UNDEFINEDFILE UNTIL UPDATE VALUE VAR VARIABLE VARYING WAIT WHEN WHILE WRITE ZERODIVIDE');
 const COBOL = words('ACCEPT ADD ADVANCING AFTER ALL AND ASSIGN AT AUTHOR BY CALL CLOSE COMPUTE CONFIGURATION CONTINUE COPY DATA DELETE DISPLAY DIVIDE DIVISION ELSE END END-CALL END-EVALUATE END-IF END-PERFORM END-READ ENVIRONMENT EVALUATE EXIT FD FILE FILE-CONTROL FROM GIVING GO GOBACK IDENTIFICATION IF INITIALIZE INPUT INPUT-OUTPUT INSPECT INTO IS LINKAGE MOVE MULTIPLY NEXT NOT OCCURS OF OPEN OR ORGANIZATION OTHER OUTPUT PERFORM PIC PICTURE PROCEDURE PROGRAM-ID READ REDEFINES REWRITE RUN SECTION SELECT SENTENCE SET STOP STRING SUBTRACT THEN THROUGH THRU TIMES TO UNSTRING UNTIL USING VALUE VARYING WHEN WITH WORKING-STORAGE WRITE');
+const SH_KEYWORDS = 'case coproc do done elif else esac fi for function if select then time until while';
+const SH = words(`${SH_KEYWORDS} alias break builtin cd command continue declare echo eval exec exit export getopts let local printf read readonly return set shift shopt source test trap typeset ulimit umask unalias unset wait`);
+/** After these the next word is a command again, and can be a keyword. */
+const SH_BEFORE_COMMAND = words('coproc do elif else if then time until while');
 const JCL = words('JOB EXEC DD PROC PEND IF THEN ELSE ENDIF INCLUDE JCLLIB OUTPUT SET CNTL ENDCNTL');
 
 // Sticky, so matching at a position never copies or rescans the line.
@@ -28,6 +32,8 @@ const EXTENSIONS: Readonly<Record<string, HiliteLanguage>> = {
   cbl: 'COBOL', cob: 'COBOL', cobol: 'COBOL', cpy: 'COBOL',
   pli: 'PLI', pl1: 'PLI', plx: 'PLI', inc: 'PLI', go: 'GO',
   js: 'JS', mjs: 'JS', cjs: 'JS', jsx: 'JS', ts: 'JS', mts: 'JS', cts: 'JS', tsx: 'JS',
+  sh: 'SH', bash: 'SH', zsh: 'SH', ksh: 'SH', bats: 'SH',
+  html: 'HTML', htm: 'HTML', xhtml: 'HTML', shtml: 'HTML',
   c: 'C', h: 'C', cpp: 'C', cc: 'C', cxx: 'C', hpp: 'C', java: 'C', rs: 'C', cs: 'C',
 };
 
@@ -35,6 +41,7 @@ const NAMES: Readonly<Record<string, HiliteLanguage>> = {
   AUTO: 'AUTO', OFF: 'OFF', DEFAULT: 'DEFAULT', REXX: 'REXX', JCL: 'JCL', COBOL: 'COBOL', COB: 'COBOL',
   PLI: 'PLI', 'PL/I': 'PLI', PL1: 'PLI', 'PL/1': 'PLI', C: 'C', 'C++': 'C', CPP: 'C', GO: 'GO', GOLANG: 'GO',
   JS: 'JS', JAVASCRIPT: 'JS', NODE: 'JS', NODEJS: 'JS', 'NODE.JS': 'JS', TS: 'JS', TYPESCRIPT: 'JS',
+  HTML: 'HTML', HTM: 'HTML', BASH: 'SH', SH: 'SH', SHELL: 'SH', ZSH: 'SH', KSH: 'SH',
 };
 
 /** The language that a HILITE operand names, in any of its usual spellings. */
@@ -67,15 +74,22 @@ const SYNTAX: Readonly<Partial<Record<HiliteLanguage, Syntax>>> = {
   GO: { keywords: GO, exactCase: true, blocks: true, lineComment: '//', escapes: true, backquotes: true },
   JS: { keywords: JS, exactCase: true, blocks: true, lineComment: '//', escapes: true, backquotes: true, regex: true },
 };
+/**
+ * Longer lines have no colors. They are data and not programs, a regular expression can
+ * run out of stack on them, and some take time that grows with the square of their length.
+ */
+const MAX_LENGTH = 10_000;
 /** State at the end of a line that is inside backquotes; other states count open comments. */
 const IN_BACKQUOTES = -1;
 
 export function detectLanguage(type: string, lines: readonly EditLine[]): HiliteLanguage {
   const known = EXTENSIONS[type.toLowerCase()];
-  const first = lines.find((l) => l.kind === 'data' && l.text.trim())?.text ?? '';
+  const first = lines.find((l) => l.kind === 'data' && l.text.trim())?.text.slice(0, 1000) ?? '';
   // A REXX program announces itself in its first comment, whatever its extension.
   if (/^\s*\/\*.*\bREXX\b/i.test(first)) return 'REXX';
   if (known) return known;
+  if (/^\s*<(!doctype\s+html|html)\b/i.test(first)) return 'HTML';
+  if (/^#!.*\b(sh|bash|zsh|ksh|dash)\b/.test(first)) return 'SH';
   if (/^#!.*\b(node|deno|bun)\b/.test(first)) return 'JS';
   if (/^package\s+\w+\s*$/.test(first)) return 'GO';
   if (/\bPROC(EDURE)?\b.*\bOPTIONS\s*\(\s*MAIN\b/i.test(first)) return 'PLI';
@@ -106,7 +120,10 @@ function scan(line: EditLine, depth: number, lang: HiliteLanguage): Scan {
 function tokenize(text: string, depthIn: number, lang: HiliteLanguage, spans: ColorSpan[]): number {
   const add = (start: number, end: number, fg: Color): void => void spans.push({ start, end, fg });
   const syntax = SYNTAX[lang];
+  if (lang === 'HTML') return text.length > MAX_LENGTH ? depthIn : tokenizeHtml(text, depthIn, spans);
+  if (lang === 'SH') return text.length > MAX_LENGTH ? depthIn : tokenizeShell(text, depthIn, spans);
   if (!syntax) return 0;
+  if (text.length > MAX_LENGTH) return depthIn;
   if (lang === 'JS' && text.startsWith('#!')) { add(0, text.length, 'turquoise'); return depthIn; }
   if (lang === 'JCL') {
     if (text.startsWith('//*')) { add(0, text.length, 'turquoise'); return 0; }
@@ -172,6 +189,217 @@ function tokenize(text: string, depthIn: number, lang: HiliteLanguage, spans: Co
     i++;
   }
   return depth;
+}
+
+/** Where a line of HTML can end. */
+const enum Html { Text, Comment, Tag, DoubleQuotes, SingleQuotes, Script, Style }
+/** The end of each state that has a fixed one. */
+const HTML_END = { [Html.Comment]: '-->', [Html.DoubleQuotes]: '"', [Html.SingleQuotes]: "'" } as const;
+const TAG = /<(?:\/?[A-Za-z][\w:.-]*|![A-Za-z]+|\?[\w:-]+)/y;
+const ATTRIBUTE = /[^\s=>"'/]+/y;
+const UNQUOTED = /[^\s>"']+/y;
+const ENTITY = /&(?:#\d{1,7}|#[xX][\dA-Fa-f]{1,6}|[A-Za-z]\w{1,31});/y;
+const STYLE = /\/\*|"[^"]*"?|'[^']*'?|@[\w-]+|[{}:;]/g;
+
+/**
+ * Colors of HTML. A tag, a comment, an attribute value and the text of a script or style
+ * can span lines, so the number kept between lines holds three things: the state (ones),
+ * which text follows the open tag (tens: 1 script, 2 style), and the state of the script
+ * or style itself (hundreds).
+ */
+function tokenizeHtml(text: string, stateIn: number, spans: ColorSpan[]): number {
+  const add = (start: number, end: number, fg: Color): void => { if (end > start) spans.push({ start, end, fg }); };
+  const match = (re: RegExp, at: number): string | undefined => { re.lastIndex = at; return re.exec(text)?.[0]; };
+  let state: Html = stateIn % 10;
+  let content = Math.floor(stateIn / 10) % 10;
+  let inner = Math.floor(stateIn / 100);
+  let afterEquals = false;
+  let i = 0;
+  while (i < text.length) {
+    if (state === Html.Comment || state === Html.DoubleQuotes || state === Html.SingleQuotes) {
+      const mark = HTML_END[state];
+      const found = text.indexOf(mark, i);
+      const end = found < 0 ? text.length : found + mark.length;
+      add(i, end, state === Html.Comment ? 'turquoise' : 'white');
+      if (found >= 0) state = state === Html.Comment ? Html.Text : Html.Tag;
+      i = end;
+      continue;
+    }
+    if (state === Html.Script || state === Html.Style) {
+      // Only its own end tag ends a script, even inside a string or comment of the script.
+      const rest = text.slice(i);
+      const found = rest.search(state === Html.Script ? /<\/script\b/i : /<\/style\b/i);
+      const own = found < 0 ? rest : rest.slice(0, found);
+      const part: ColorSpan[] = [];
+      // The state of JavaScript starts at -1, and this number must not be negative.
+      if (state === Html.Script) inner = tokenize(own, inner - 1, 'JS', part) + 1;
+      else inner = tokenizeStyle(own, inner, part);
+      for (const s of part) add(s.start + i, s.end + i, s.fg);
+      i += own.length;
+      if (found >= 0) { state = Html.Text; inner = 0; }
+      continue;
+    }
+    const ch = text.charAt(i);
+    if (state === Html.Tag) {
+      if (ch === '>') {
+        add(i, ++i, 'red');
+        // The text of a script starts outside any JavaScript comment or string, which is 1 here.
+        state = content === 1 ? Html.Script : content === 2 ? Html.Style : Html.Text;
+        inner = content === 1 ? 1 : 0;
+        content = 0;
+      } else if (ch === '"' || ch === "'") {
+        // The search for the end starts after this quote, which gets its color here.
+        add(i, ++i, 'white');
+        state = ch === '"' ? Html.DoubleQuotes : Html.SingleQuotes;
+        afterEquals = false;
+      } else if (ch === '=') {
+        add(i, ++i, 'yellow');
+        afterEquals = true;
+      } else {
+        const word = match(afterEquals ? UNQUOTED : ATTRIBUTE, i);
+        if (word) { add(i, i + word.length, afterEquals ? 'white' : 'pink'); afterEquals = false; }
+        else if (ch === '/') add(i, i + 1, 'red');
+        i += word?.length ?? 1;
+      }
+      continue;
+    }
+    if (text.startsWith('<!--', i)) { add(i, i + 4, 'turquoise'); i += 4; state = Html.Comment; continue; }
+    const tag = ch === '<' ? match(TAG, i) : undefined;
+    const entity = ch === '&' ? match(ENTITY, i) : undefined;
+    if (tag) {
+      add(i, i + tag.length, 'red');
+      state = Html.Tag;
+      content = /^<script$/i.test(tag) ? 1 : /^<style$/i.test(tag) ? 2 : 0;
+    } else if (entity) add(i, i + entity.length, 'pink');
+    i += tag?.length ?? entity?.length ?? 1;
+  }
+  return state + 10 * content + 100 * inner;
+}
+
+/** Colors of CSS: comments, strings, rules such as @media, and punctuation. The state is 1 inside a comment. */
+function tokenizeStyle(text: string, stateIn: number, spans: ColorSpan[]): number {
+  let open = stateIn === 1;
+  let i = 0;
+  while (i < text.length) {
+    if (open) {
+      const found = text.indexOf('*/', i);
+      const end = found < 0 ? text.length : found + 2;
+      spans.push({ start: i, end, fg: 'turquoise' });
+      open = found < 0;
+      i = end;
+      continue;
+    }
+    STYLE.lastIndex = i;
+    const token = STYLE.exec(text);
+    if (!token) break;
+    const end = token.index + token[0].length;
+    open = token[0] === '/*';
+    const first = token[0].charAt(0);
+    spans.push({ start: token.index, end, fg: open ? 'turquoise' : first === '@' ? 'red' : first === '"' || first === "'" ? 'white' : 'yellow' });
+    i = end;
+  }
+  return open ? 1 : 0;
+}
+
+/** Where a line of a shell script can end. From HereDoc on, the number tells which here-document is open. */
+const enum Shell { Command, SingleQuotes, DoubleQuotes, HereDoc }
+/** End marks of here-documents, because only a number is kept between lines. Their number is their index here. */
+const hereMarks: string[] = [];
+const HERE = /<<(-?)[ \t]*(?:'([^'\s]+)'|"([^"\s]+)"|\\?([A-Za-z_][\w.-]*))/y;
+const VARIABLE = /\$(?:\{[^}]*\}?|[A-Za-z_]\w*|[\d@*#?$!-])/y;
+const SHELL_WORD = /[^\s;&|()<>"'`$\\]+/y;
+
+/** Colors of sh, bash and similar shells. Keywords count only where a command can start: `echo if` has none. */
+function tokenizeShell(text: string, stateIn: number, spans: ColorSpan[]): number {
+  const add = (start: number, end: number, fg: Color): void => { if (end > start) spans.push({ start, end, fg }); };
+  if (stateIn >= Shell.HereDoc) {
+    add(0, text.length, 'white');
+    const mark = hereMarks[stateIn - Shell.HereDoc] ?? '';
+    // The mark starts with "-" for <<-, which allows tabs before the end.
+    return (mark.startsWith('-') ? text.replace(/^\t+/, '') : text) === mark.slice(1) ? Shell.Command : stateIn;
+  }
+  const match = (re: RegExp, at: number): RegExpExecArray | null => { re.lastIndex = at; return re.exec(text); };
+  let state = stateIn;
+  let commandNext = true;
+  /** `in` belongs to the for, case or select before it. */
+  let inNext = false;
+  let here = -1;
+  let i = 0;
+  while (i < text.length) {
+    if (state === Shell.SingleQuotes) {
+      const found = text.indexOf("'", i);
+      const end = found < 0 ? text.length : found + 1;
+      add(i, end, 'white');
+      if (found >= 0) state = Shell.Command;
+      i = end;
+      continue;
+    }
+    const ch = text.charAt(i);
+    const variable = ch === '$' ? match(VARIABLE, i)?.[0] : undefined;
+    if (state === Shell.DoubleQuotes) {
+      if (variable) { add(i, i + variable.length, 'pink'); i += variable.length; continue; }
+      const start = i;
+      // Up to the end of the string or the next variable; a lone $ is text.
+      do i += text.charAt(i) === '\\' ? 2 : 1; while (i < text.length && text.charAt(i) !== '"' && text.charAt(i) !== '$');
+      if (ch === '"') { i = start + 1; state = Shell.Command; }
+      i = Math.min(i, text.length);
+      add(start, i, 'white');
+      continue;
+    }
+    if (variable) { add(i, i + variable.length, 'pink'); i += variable.length; commandNext = false; continue; }
+    if (ch === '\\') { i += 2; commandNext = false; continue; }
+    if (ch === "'" || ch === '"') {
+      add(i, ++i, 'white');
+      state = ch === "'" ? Shell.SingleQuotes : Shell.DoubleQuotes;
+      commandNext = false;
+      continue;
+    }
+    // A # inside a word, as in a#b, is no comment.
+    if (ch === '#' && (i === 0 || /[\s;&|()]/.test(text.charAt(i - 1)))) { add(i, text.length, 'turquoise'); break; }
+    if (text.startsWith('((', i)) {
+      // Arithmetic: << is a shift here, and # gives a number base.
+      const found = text.indexOf('))', i + 2);
+      const end = found < 0 ? text.length : found + 2;
+      for (let at = i; at < end; at++) {
+        const name = text.charAt(at) === '$' ? match(VARIABLE, at)?.[0] : undefined;
+        if (name) { add(at, Math.min(end, at + name.length), 'pink'); at += name.length - 1; }
+        else if (/[-+*/%=<>&|^!~?:]/.test(text.charAt(at))) add(at, at + 1, 'yellow');
+      }
+      i = end;
+      commandNext = false;
+      continue;
+    }
+    if (text.startsWith('<<<', i)) { add(i, i + 3, 'yellow'); i += 3; continue; }
+    const doc = ch === '<' ? match(HERE, i) : null;
+    if (doc) {
+      const mark = `${doc[1] || ' '}${doc[2] ?? doc[3] ?? doc[4] ?? ''}`;
+      // With two here-documents on one line only the first is followed.
+      if (here < 0) here = hereMarks.includes(mark) ? hereMarks.indexOf(mark) : hereMarks.push(mark) - 1;
+      add(i, i + 2 + (doc[1]?.length ?? 0), 'yellow');
+      add(i + 2 + (doc[1]?.length ?? 0), i + doc[0].length, 'white');
+      i += doc[0].length;
+      continue;
+    }
+    const word = match(SHELL_WORD, i)?.[0];
+    if (word) {
+      const keyword = (commandNext && SH.has(word)) || (inNext && word === 'in');
+      if (keyword) add(i, i + word.length, 'red');
+      else if (/^(?:[{}!]|\[\[?|\]\]?|==?|=~|!=)$/.test(word)) add(i, i + word.length, 'yellow');
+      if (commandNext && /^(for|case|select)$/.test(word)) inNext = true;
+      else if (word === 'in') inNext = false;
+      // An assignment before a command, as in LANG=C sort, keeps the place of the command.
+      commandNext = commandNext && (SH_BEFORE_COMMAND.has(word) || /^(?:[{}!]|[A-Za-z_]\w*\+?=.*)$/.test(word));
+      i += word.length;
+      continue;
+    }
+    if (/[;&|()<>`]/.test(ch)) {
+      add(i, i + 1, 'yellow');
+      if (!/[<>]/.test(ch)) commandNext = true;
+    }
+    i++;
+  }
+  // The document starts on the next line, also when a string is still open here.
+  return here >= 0 && state === Shell.Command ? Shell.HereDoc + here : state;
 }
 
 const LOOK_BACK = 5000;

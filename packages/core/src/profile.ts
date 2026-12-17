@@ -1,4 +1,4 @@
-export type HiliteLanguage = 'AUTO' | 'OFF' | 'DEFAULT' | 'REXX' | 'JCL' | 'COBOL' | 'PLI' | 'C' | 'GO' | 'JS';
+export type HiliteLanguage = 'AUTO' | 'OFF' | 'DEFAULT' | 'REXX' | 'JCL' | 'COBOL' | 'PLI' | 'C' | 'GO' | 'JS' | 'HTML' | 'SH';
 
 /** Edit settings kept per file type. */
 export interface EditProfile {

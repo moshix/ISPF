@@ -1,6 +1,6 @@
 # ISPF Editor
 
-Version 0.3
+Version 0.4
 
 An editor for ordinary files on macOS, Linux and Windows that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It runs in a window or in a terminal. It needs no mainframe and no 3270 emulator.
 
@@ -14,28 +14,32 @@ Download the file for your system, or [build it](#build-it-yourself).
 
 | System | File in `bin/` | How to install |
 |---|---|---|
-| macOS, Apple silicon | `ispf-editor-0.3.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
-| macOS, Intel | `ispf-editor-0.3.0-mac-x64.dmg` | The same |
+| macOS, Apple silicon | `ispf-editor-0.4.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
+| macOS, Intel | `ispf-editor-0.4.0-mac-x64.dmg` | The same |
 | Linux, amd64 | `.deb`, `.AppImage` or `.tar.gz` | `sudo apt install ./<file>.deb`, or make the AppImage executable and start it |
-| Windows, amd64 | `...-setup.exe`, `...-portable.exe` or `.zip` | Run the setup, or start the portable file directly |
 
-This release is not signed, so macOS and Windows warn you the first time:
+There are no Windows packages at the moment.
 
-- **macOS:** open the app once, then choose **Open Anyway** in System Settings, Privacy & Security.
-- **Windows:** choose **More info**, then **Run anyway**.
+This release is not signed, so macOS warns you the first time: open the app once, then choose **Open Anyway** in System Settings, Privacy & Security.
 
 To update, quit the running editor first (Cmd+Q on macOS). macOS ends a program whose files are replaced while it runs.
 
 ### Terminal version
 
-This needs [Node.js](https://nodejs.org) 22.12 or later and a C compiler, which builds two small helpers. In the project folder:
+One file named `ispf`, which needs no Node.js on the computer. `./build_cmd.sh` builds it:
+
+| File | System |
+|---|---|
+| `dist/ispf` | The computer you build on |
+| `dist/linux-amd64/ispf` | Linux, amd64 |
+
+Copy it to a folder in your `PATH`, and the `ispf` command works everywhere:
 
 ```sh
-./build_cmd.sh  # builds the terminal version into dist/
-npm link        # makes the ispf command available everywhere
+sudo cp dist/ispf /usr/local/bin/ispf
 ```
 
-Without `npm link`, start it with `node dist/ispf.mjs`.
+The file is about 120 MB, because it contains Node.js. On the first start it writes two small helper programs to its settings folder.
 
 ### REXX, for macros
 
@@ -106,7 +110,7 @@ Type in the data area. Commands go on the command line or over the line numbers,
 | `SORT 1 8` | Sort by columns |
 | `CUT` `PASTE` `COPY` `CREATE` `REPLACE` | Work with the clipboard and other files |
 | `UNDO` `REDO` | Take back a step, or do it again |
-| `SAVE` `END` `CANCEL` | Save, save and leave, leave without saving |
+| `SAVE` `END` `CANCEL` | Save, leave, leave without saving. The last two ask first when the file has changes |
 | `HI JCL` | Syntax colors, see below |
 | `PROFILE INSERT OFF` | Typing replaces text instead of inserting it; `PROFILE INSERT ON` changes it back. Kept for this file type |
 | `HEX` `CAPS` `PROFILE` | Hexadecimal, upper case, and all settings of this file type |
@@ -120,8 +124,10 @@ FIND and CHANGE also take pictures (`P'###'`), exact case (`C'Abc'`), hexadecima
 | `F2` or `SPLIT` | Opens another screen. With the cursor in the middle, the window is divided there; near the top or bottom, each screen uses the whole window |
 | `F9` or `SWAP` | Goes to the other screen. In a divided window a click does the same |
 | `SPLIT NEW` | Opens one more screen, up to 8 |
-| `SWAP LIST`, `SWAP 3` | Lists the screens, or goes to screen 3 |
-| `=X` | Closes this screen and saves its file as `END` does |
+| `SWAP LIST`, `SWAP 3` | Lists the screens, or goes to screen 3. In the list, `C` stops a command that does not react to Ctrl+C |
+| `=X` | Closes this screen. A changed file is asked about first |
+
+On a line with several commands, `SPLIT`, `SWAP` and `START` must be the last one.
 
 ### Syntax colors
 
@@ -136,17 +142,19 @@ The editor chooses the language from the file name or the first line. To choose 
 | `HI C` | C and C++ |
 | `HI GO` | Go |
 | `HI JS` or `HI NODE` | JavaScript and TypeScript, for Node.js |
+| `HI HTML` | HTML, with JavaScript and CSS inside it |
+| `HI BASH` or `HI SH` | Shell scripts |
 | `HI AUTO` | Choose by file again |
 | `HI OFF` | No colors |
 
-The editor remembers the choice for this file type.
+The editor remembers the choice for this file type. Lines of more than 10,000 characters have no colors.
 
 ### Keys
 
 | Key | What it does |
 |---|---|
 | F1 | Help. After a message it explains the message |
-| F3 | Save and leave |
+| F3 | Leave. If the file has changes, type `S` to save them or `D` to drop them; F3 again goes back to editing |
 | F5, F6 | Repeat FIND, repeat CHANGE |
 | F7, F8, F10, F11 | Scroll up, down, left, right |
 | F12 | Bring back the last command |
@@ -155,6 +163,10 @@ The editor remembers the choice for this file type.
 | Esc | Stop a running macro and undo its changes |
 
 Function keys can be changed in option 0.3. Shift+F1 to Shift+F12 are F13 to F24. Where a terminal does not send them, press Esc and then Shift and a number. In a terminal, change the text size with the terminal's own keys.
+
+### Commands and shells
+
+Option `6` runs a command of your system and shows its output on the same panel; F7 and F8 scroll it. Enter `bash` or another shell to get a live terminal there, and leave it with `exit`. `%NAME` runs a REXX program.
 
 ### Screen size and colors
 
@@ -216,21 +228,22 @@ To see the mechanism work, enter the path of the sample engine itself. It runs o
 - Enter runs the commands on the screen, as in ISPF. Option 0.1 can make it start a new line instead.
 - CAPS, NUMBER and STATS are off at first, because they would change ordinary source files. RECOVERY is on.
 - A `;` inside quotes is text and does not separate commands.
-- Every character takes one column. A tab shows as `»`, and wide characters such as emoji show as a placeholder. The file itself is not changed.
+- `END`, `RETURN`, `=X` and `CANCEL` ask before they leave a changed file. For the ISPF behavior, with AUTOSAVE, set CONFIRM LEAVE to NO in option 0.1. Macros are never asked.
+- Files are UTF-8. Chinese, Japanese, Korean and emoji take two columns. A file that is not valid UTF-8 opens as Latin-1 and keeps its bytes. A tab shows as `»`.
 
 ## Not in this release
 
-The line commands TE, HX, AK, BK and OK, COMPARE, HIDE, MOVE, line renumbering, SUBMIT, nested EDIT, menu options 4, 5, S and C, and ISPEXEC panels in macros.
+The line commands TE, HX, AK, BK and OK, COMPARE, HIDE, MOVE, line renumbering, SUBMIT, nested EDIT, and ISPEXEC panels in macros.
 
 ## Build it yourself
 
 ```sh
-./build.sh              # macOS, Linux amd64 and Windows
-./build.sh linux        # or only mac, linux or windows
+./build.sh              # macOS and Linux amd64
+./build.sh linux        # or only mac or linux
 ./build_cmd.sh          # only the terminal version, into dist/
 ```
 
-The window version goes to `bin/`. It needs Node.js 22.12 or later and [zig](https://ziglang.org) (`brew install zig`). The macOS version can only be built on a Mac.
+The window version goes to `bin/`. Both scripts need Node.js 22.12 or later and [zig](https://ziglang.org) (`brew install zig`), and `build_cmd.sh` also a C compiler. The macOS version can only be built on a Mac.
 
 For development: `npm run check` runs the type check, lint and tests, and `npm run desktop` starts the window version from source.
 

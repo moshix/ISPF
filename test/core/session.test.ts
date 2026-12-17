@@ -1,6 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { frameText } from '@ispf/core';
+import { frameText, runCells } from '@ispf/core';
 import { cmd, lc, open, screen, texts, type } from './helpers.ts';
 
 describe('screen', () => {
@@ -17,8 +17,9 @@ describe('screen', () => {
   });
   it('keeps the grid intact with tabs, wide characters and emoji', () => {
     const s = open(['a\tb 漢 😀 é']);
-    const row = s.render().lines[3]!.map((r) => r.text).join('');
-    expect(row).toHaveLength(80);
+    const row = s.render().lines[3]!;
+    expect(row.flatMap(runCells)).toHaveLength(80);
+    expect(row.map((r) => r.text).join('')).toContain(' a»b 漢 😀 é ');
     expect(texts(s)).toEqual(['a\tb 漢 😀 é']);
   });
 });
@@ -89,6 +90,20 @@ describe('typing and undo', () => {
     expect(await at(2, 'A')).toEqual(['A', 'one', 'two']);
     expect(await at(5, 'A')).toEqual(['one', 'two', 'A']);
     expect(await at(3, 'A\nB', [])).toEqual(['A', 'B']);
+  });
+  it('pastes after the last line when only the end of the file is visible', async () => {
+    const s = open(['one', 'two']);
+    s.top = s.store.length;
+    s.cursor = { zone: 'cmd', id: 0, col: 0 };
+    await s.handle({ type: 'paste', text: 'A\nB\n' });
+    expect(texts(s)).toEqual(['one', 'two', 'A', 'B']);
+  });
+  it('a line pasted in the line numbers moves the text also while typing replaces it', async () => {
+    const s = open(['one']);
+    s.insertMode = false;
+    s.cursor = { zone: 'lc', id: s.store.at(0)!.id, col: 0 };
+    await s.handle({ type: 'paste', text: 'ab' });
+    expect(texts(s)).toEqual(['abone']);
   });
   it('pastes several lines into the file from the command line, and one line as a command', async () => {
     const s = open(['one']);

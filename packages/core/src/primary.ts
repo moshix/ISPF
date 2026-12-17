@@ -6,6 +6,7 @@ import {
   type Columns, type Context, type Direction, type Hit, type SearchString, type StringType,
 } from './search.ts';
 import type { EditSession, FindState } from './session.ts';
+import { splitAtBounds } from './text.ts';
 import type { EditLine } from './store.ts';
 
 export interface Token {
@@ -462,7 +463,13 @@ function addTexts(s: EditSession, index: number, texts: readonly string[]): void
   else if (add[0]) s.cursor = { zone: 'lc', id: add[0].id, col: 0 };
 }
 
-const closeSession = (s: EditSession, how: NonNullable<EditSession['closed']>): number => {
+/** True when the application asks the user first. A macro decides by itself, as in ISPF. */
+const asksFirst = (s: EditSession): boolean => {
+  s.asked = !s.macroLevel && !s.readOnly && s.isDirty() && !!s.host.confirmLeave?.(s);
+  return s.asked;
+};
+
+export const closeSession = (s: EditSession, how: NonNullable<EditSession['closed']>): number => {
   s.saveProfile();
   s.closed = how;
   return 0;
@@ -613,6 +620,8 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       s.setMessage(`Insert ${insert}`, insert === 'ON' ? 'Typing inserts text' : 'Typing replaces text. The Insert key changes this for the moment.');
       return 0;
     }
+    // INSERT is no profile name: switching to another profile could also turn AUTOSAVE on.
+    if (words.includes('INSERT')) throw new CommandError('Invalid operand', 'Use PROFILE INSERT ON or PROFILE INSERT OFF');
     const count = Number(words.find((w) => /^\d$/.test(w)) ?? 5);
     const name = words.find((w) => /^[A-Z]/.test(w) && w !== 'RESET');
     if (name) {
@@ -663,7 +672,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const lang = named && hiliteLanguage(named);
     const known = ['ON', 'RESET', 'FIND', 'CURSOR', 'LOGIC', 'IFLOGIC', 'DOLOGIC', 'NOLOGIC', 'PAREN', 'SEARCH', 'DISABLED'];
     const bad = words.find((w) => w !== named && !known.includes(w));
-    if (bad) throw new CommandError('Invalid operand', `${bad} is not known. Languages: JCL REXX COBOL PLI C GO JS, or AUTO, DEFAULT, OFF`);
+    if (bad) throw new CommandError('Invalid operand', `${bad} is not known. Languages: JCL REXX COBOL PLI C GO JS HTML BASH, or AUTO, DEFAULT, OFF`);
     const later = words.find((w) => ['LOGIC', 'IFLOGIC', 'DOLOGIC', 'PAREN', 'SEARCH'].includes(w));
     if (later) throw new CommandError('Not available yet', `HILITE ${later} is planned for a later release`);
     s.profile.hilite = lang || 'AUTO';
@@ -728,11 +737,12 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   },
   END: async (s) => {
     if (s.readOnly || !s.isDirty()) return closeSession(s, 'unchanged');
+    if (asksFirst(s)) return 4;
     if (s.profile.autosave) { await s.save(); return closeSession(s, 'saved'); }
     if (s.profile.autosavePrompt) throw new CommandError('Data changed-SAVE/CANCEL', 'AUTOSAVE is OFF. Enter SAVE to keep the changes or CANCEL to discard them.');
     return closeSession(s, 'cancelled');
   },
-  CANCEL: (s) => closeSession(s, 'cancelled'),
+  CANCEL: (s) => (asksFirst(s) ? 4 : closeSession(s, 'cancelled')),
   UP: scrollBy('UP'), DOWN: scrollBy('DOWN'), LEFT: scrollBy('LEFT'), RIGHT: scrollBy('RIGHT'),
   TOP: (s) => { s.scroll('UP', 'MAX'); return 0; },
   BOTTOM: (s) => { s.scroll('DOWN', 'MAX'); return 0; },
@@ -786,7 +796,7 @@ function sort(s: EditSession, tokens: readonly Token[]): number {
     if (l?.kind === 'data' && (!xOnly || l.excluded) && (!nxOnly || !l.excluded)) slots.push(i);
   }
   if (!slots.length) return 8;
-  const cut = (text: string, f: SortField): string => text.slice(f.start, f.end === Infinity ? undefined : f.end).trimEnd();
+  const cut = (text: string, f: SortField): string => splitAtBounds(text, { left: f.start, right: f.end })[1].trimEnd();
   const collator = new Intl.Collator();
   const compare = s.profile.hex ? (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0) : collator.compare;
   const keyed = slots.map((i) => { const line = s.store.at(i)!; return { line, keys: fields.map((f) => cut(line.text, f)) }; });
@@ -805,10 +815,12 @@ function sort(s: EditSession, tokens: readonly Token[]): number {
     const from = sorted[i]!.line;
     if (whole) { all[slot] = from; return; }
     // Only the text within the bounds moves; the rest of each line stays.
+    // A wide character on a bound is not cut; the text after it stays in place where the new part fits.
     const here = keyed[i]!.line;
-    const part = from.text.slice(left, right === Infinity ? undefined : right);
-    const after = right === Infinity ? '' : here.text.slice(right);
-    all[slot] = { ...here, text: here.text.slice(0, left).padEnd(left) + (after ? part.padEnd(right - left) + after : part) };
+    const [, part] = splitAtBounds(from.text, s.bounds);
+    const [start, mid, after] = splitAtBounds(here.text, s.bounds);
+    const before = start.padEnd(left);
+    all[slot] = { ...here, text: before + (after ? part.trimEnd().padEnd(start.length + mid.length - before.length) + after : part) };
   });
   s.store.replaceAll(all);
   s.setMessage(`${slots.length} lines sorted`);

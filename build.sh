@@ -1,19 +1,22 @@
 #!/bin/bash
-# Builds the desktop packages for macOS, Linux and Windows into bin/.
+# Builds the desktop packages for macOS and Linux into bin/.
+#
+# Windows is switched off for now. To build it again, use the commented lines marked
+# WINDOWS below, and the one in release.sh.
 set -euo pipefail
 cd "$(dirname "$0")"
 
 usage() {
   cat <<'TEXT'
-Usage: ./build.sh [mac|linux|windows|all]
+Usage: ./build.sh [mac|linux|all]
 
   mac      dmg and zip for Apple silicon and Intel (needs macOS)
   linux    AppImage, deb and tar.gz for amd64
-  windows  installer, portable exe and zip for amd64
   all      everything above (default)
 
-The results are in bin/. The macOS and Windows packages are not signed with
-a certificate, so both systems show a warning when they are first opened.
+The results are in bin/, and packages of other versions there are deleted. The
+macOS packages are not signed with a certificate, so macOS shows a warning when
+they are first opened.
 
 Needs Node.js 22.12 or later, npm, zig and, the first time, an internet connection.
 Regina REXX is not included; the editor uses an installed copy.
@@ -26,12 +29,16 @@ step() { printf '\n==> %s\n' "$*"; }
 [ $# -le 1 ] || { usage >&2; exit 2; }
 case "${1:-all}" in
   -h|--help) usage; exit 0 ;;
-  mac|linux|windows) targets=$1 ;;
+  # WINDOWS: mac|linux|windows) targets=$1 ;;
+  mac|linux) targets=$1 ;;
+  windows) fail "the Windows version is switched off for now (see the top of this script)" ;;
   all)
-    targets="mac linux windows"
+    # WINDOWS: targets="mac linux windows"
+    targets="mac linux"
     if [ "$(uname)" != Darwin ]; then
       echo "NOTE: macOS packages can only be built on a Mac; they are skipped." >&2
-      targets="linux windows"
+      # WINDOWS: targets="linux windows"
+      targets="linux"
     fi ;;
   *) usage >&2; exit 2 ;;
 esac
@@ -53,6 +60,17 @@ if [ ! -x node_modules/.bin/electron-builder ] || [ ! -x node_modules/.bin/esbui
   step "Installing dependencies"
   npm ci
 fi
+
+# The git tree of the files as they are now, committed or not. release.sh compares it with
+# the commit it publishes. A copy of the index leaves the user's staged changes alone.
+source_tree() (
+  index=$(mktemp -d)
+  trap 'rm -rf "$index"' EXIT
+  cp "$(git rev-parse --git-path index)" "$index/index" 2>/dev/null || exit 0
+  export GIT_INDEX_FILE="$index/index"
+  git add -A 2>/dev/null && git write-tree 2>/dev/null || true
+)
+built=$(source_tree)
 
 step "Checking types"
 npm run --silent typecheck
@@ -84,8 +102,10 @@ mkdir -p "$work"
 # finish <mac|linux|win>: replaces the earlier packages of one system with the new ones
 finish() {
   ls "$work"/ispf-editor-*-"$1"-* >/dev/null 2>&1 || fail "no $1 packages were built"
-  rm -f bin/ispf-editor-*-"$1"-*
+  rm -f bin/ispf-editor-*-"$1"-* "bin/.source-$1"
   find "$work" -maxdepth 1 -type f -name "ispf-editor-*-$1-*" ! -name '*.blockmap' ! -name '*__uninstaller*' -exec mv {} bin/ \;
+  # Files that changed during the build may or may not be in the packages: leave no record.
+  if [ -n "$built" ] && [ "$(source_tree)" = "$built" ]; then echo "$built" > "bin/.source-$1"; fi
   rm -rf "$work"
   mkdir -p "$work"
 }
@@ -104,15 +124,26 @@ for target in $targets; do
       helper linux-x64 x86_64-linux-gnu.2.17
       package --linux --x64
       finish linux ;;
-    windows)
-      helper win-x64 x86_64-windows-gnu .exe
-      # The installers need extra tools; a zip does not, so it is the fallback.
-      if ! package --win nsis portable zip --x64; then
-        echo "WARNING: the Windows installers could not be built here. Building only a zip." >&2
-        rm -rf "$work"
-        package --win zip --x64
-      fi
-      finish win ;;
+    # WINDOWS
+    # windows)
+    #   helper win-x64 x86_64-windows-gnu .exe
+    #   # The installers need extra tools; a zip does not, so it is the fallback.
+    #   if ! package --win nsis portable zip --x64; then
+    #     echo "WARNING: the Windows installers could not be built here. Building only a zip." >&2
+    #     rm -rf "$work"
+    #     package --win zip --x64
+    #   fi
+    #   finish win ;;
+  esac
+done
+
+# Packages of other versions, also of systems that were not built now. This runs only after
+# every build above has worked, so a failed build never leaves bin/ without packages.
+version=$(node -p 'require("./package.json").version')
+for file in bin/ispf-editor-*; do
+  case "$file" in
+    "bin/ispf-editor-$version-"*) ;;
+    bin/ispf-editor-[0-9]*) echo "Deleting package of another version: $file"; rm -f "$file" ;;
   esac
 done
 

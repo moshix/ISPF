@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -14,7 +14,7 @@ class Driver {
   exited = false;
   clip = '';
   private changed = 0;
-  readonly app: App;
+  app: App;
   constructor() {
     this.state.settings.libraryRoot = join(this.dir, 'lib');
     this.app = new App({
@@ -180,7 +180,278 @@ describe('split screen', () => {
   });
 });
 
+/** Needs the REXX helper and an installed Regina, as the macro tests do. */
+const rexx = existsSync(helper);
+function macro(d: Driver, name: string, ...commands: string[]): void {
+  writeFileSync(join(d.dir, `${name.toLowerCase()}.rexx`), `/* REXX */\naddress ISREDIT\n'MACRO'\n${commands.map((c) => `'${c}'`).join('\n')}\n`);
+  d.state.settings.macroFolders = [d.dir];
+}
+
+describe('commands after one that goes to another screen', () => {
+  it('are refused as a whole', async () => {
+    const d = await twoFiles();
+    for (const line of ['swap;end', 'save;SWAP NEXT;=x', 'split new;=3.4', 'builtin swap;end', 'start;=x']) {
+      await d.enter(line);
+      expect(d.text, line).toMatch(/(SWAP|SPLIT|START) MUST BE LAST/);
+      expect(d.text).toContain('file b');
+      expect(d.app.openFiles).toHaveLength(2);
+      await d.send(d.key('Home'), d.key('EraseEof'));
+    }
+    await d.enter('c file new;swap');
+    expect(d.text).toContain('file a');
+  });
+
+  it.skipIf(!rexx)('end the session of the macro that contains them', async () => {
+    const d = await twoFiles();
+    macro(d, 'OTHER', 'swap', 'end');
+    await d.enter('c file two');
+    await d.send(d.key('Home'), d.key('Home'));
+    await d.enter('other');
+    // b.txt was saved and closed; a.txt is visible and still works.
+    expect(readFileSync(join(d.dir, 'b.txt'), 'utf8')).toBe('two b\n');
+    expect(d.app.openFiles).toEqual([expect.stringMatching(/a\.txt$/)]);
+    expect(d.text).toContain('file a');
+    await d.enter('end');
+    expect(d.app.openFiles).toEqual([]);
+  });
+
+  it.skipIf(!rexx)('jump in the screen of the macro that contains them', async () => {
+    const d = await twoFiles();
+    macro(d, 'OTHER', 'swap', '=2');
+    await d.enter('other');
+    expect(d.app.openFiles).toEqual([expect.stringMatching(/a\.txt$/)]);
+    expect(d.text).toContain('EDIT - ENTRY PANEL');
+    await d.send(d.f(9));
+    expect(d.text).toContain('file a');
+  });
+});
+
+describe('leaving a changed file', () => {
+  const read = (d: Driver, name: string): string => readFileSync(join(d.dir, name), 'utf8');
+  /** a.txt is open and changed, as after `ispf a.txt`. */
+  async function changed(confirm = true): Promise<Driver> {
+    const d = new Driver();
+    d.state.settings.confirmLeave = confirm;
+    writeFileSync(join(d.dir, 'a.txt'), 'one\ntwo\n');
+    const e = new App({
+      state: d.state, cwd: d.dir, helper, terminal: 'TEST', clipboard: { read: async () => '', write: async () => undefined },
+      onChange: () => undefined, onExit: () => void (d.exited = true),
+    });
+    d.app = e;
+    e.resize(24, 80);
+    await e.openFile('a.txt');
+    await d.send(click(4, 10), 'X');
+    expect(d.text).toContain('twXo');
+    return d;
+  }
+  const command = async (d: Driver, text: string): Promise<string> => { await d.send(d.key('Home'), d.key('Home')); return d.enter(text); };
+
+  it('F3 asks, and S saves and ends the application', async () => {
+    const d = await changed();
+    await d.send(d.f(3));
+    expect(d.text).toContain('CONFIRM LEAVE');
+    expect(d.text).toMatch(/FILE: {4}a\.txt/);
+    expect([d.exited, read(d, 'a.txt')]).toEqual([false, 'one\ntwo\n']);
+    await d.enter('s');
+    expect([d.exited, read(d, 'a.txt')]).toEqual([true, 'one\ntwXo\n']);
+  });
+
+  it('ignores an answer that was typed before the question was visible', async () => {
+    const d = await changed();
+    // All of this is waiting before the panel is opened.
+    for (const e of [d.f(3), { type: 'text', text: 'd' }, d.key('Enter')] as const) d.app.handle(e);
+    await expect.poll(() => d.app.busy).toBe(false);
+    // The panel is open now, but nothing was drawn since.
+    d.app.handle({ type: 'text', text: 'd' });
+    d.app.handle(d.key('Enter'));
+    await d.settle();
+    expect(d.text).toMatch(/CONFIRM LEAVE[^]*===>\n/);
+    expect([d.exited, d.app.hasUnsavedChanges()]).toEqual([false, true]);
+    await d.enter('d');
+    expect([d.exited, read(d, 'a.txt')]).toEqual([true, 'one\ntwo\n']);
+  });
+
+  it('shows the question in a part with four rows', async () => {
+    const d = await changed();
+    await d.send(click(4, 8), d.f(2));
+    await d.send(d.f(9));
+    await d.send(d.f(3));
+    const rows = d.text.split('\n').slice(0, 4);
+    expect(rows.join('\n')).toMatch(/CONFIRM LEAVE[^]*a\.txt[^]*S saves, D discards/);
+    const { cursor } = d.app.render();
+    expect(cursor.row).toBe(3);
+    await d.send('x');
+    expect(d.text.split('\n')[3]).toMatch(/===> x/i);
+  });
+
+  it('D leaves without saving', async () => {
+    const d = await changed();
+    await d.send(d.f(3));
+    await d.enter('D');
+    expect([d.exited, read(d, 'a.txt')]).toEqual([true, 'one\ntwo\n']);
+    expect(d.state.findRecovery(join(d.dir, 'a.txt'))).toEqual([]);
+  });
+
+  it.each(['F3', 'Enter'])('%s goes back to editing with nothing lost', async (how) => {
+    const d = await changed();
+    const before = d.app.render();
+    await d.send(d.f(3));
+    await d.enter('q');
+    expect(d.text).toContain('ENTER S OR D');
+    expect(d.exited).toBe(false);
+    await d.send(d.key('Backspace'), d.key('EraseEof'), how === 'F3' ? d.f(3) : d.key('Enter'));
+    const after = d.app.render();
+    expect([frameText(after), after.cursor, after.insertMode]).toEqual([frameText(before), before.cursor, before.insertMode]);
+    expect(d.app.hasUnsavedChanges()).toBe(true);
+    await d.send({ type: 'edit', action: 'undo' });
+    expect(d.text).toContain('000002 two');
+    // Now there is nothing to ask.
+    await d.send(d.f(3));
+    expect(d.exited).toBe(true);
+  });
+
+  it('every way out asks, and goes on to its target after the answer', async () => {
+    for (const [way, target] of [['=3.4', 'DATA SET LIST UTILITY'], ['=2', 'EDIT - ENTRY PANEL'], ['=x', undefined], ['return', undefined], ['cancel', undefined], ['end', undefined]] as const) {
+      const d = await changed();
+      await command(d, way);
+      expect(d.text, way).toContain('CONFIRM LEAVE');
+      // Going back drops the target; END afterwards only ends.
+      await d.send(d.f(3));
+      expect(d.text, way).toContain('twXo');
+      expect(d.exited).toBe(false);
+      await command(d, way);
+      await d.enter('s');
+      expect(read(d, 'a.txt'), way).toBe('one\ntwXo\n');
+      if (target) expect(d.text).toContain(target);
+      expect(d.exited, way).toBe(!target);
+    }
+  });
+
+  it('drops the jump when the user goes on editing', async () => {
+    const d = await changed();
+    await command(d, '=3.4');
+    await d.send(d.f(3), d.f(3));
+    await d.enter('d');
+    expect(d.exited).toBe(true);
+  });
+
+  it('commands after END are dropped', async () => {
+    const d = await changed();
+    await command(d, 'end;c one ONE');
+    await d.send(d.f(3));
+    expect(d.text).toContain('000001 one');
+  });
+
+  it('does not ask without changes, in browse, or after SAVE', async () => {
+    const d = await changed();
+    await command(d, 'save;end');
+    expect([d.exited, read(d, 'a.txt')]).toEqual([true, 'one\ntwXo\n']);
+    for (const browse of [true, false]) {
+      const e = new Driver();
+      writeFileSync(join(e.dir, 'a.txt'), 'one\n');
+      await e.app.openFile('a.txt', { browse });
+      await e.send(e.f(3));
+      expect(e.text).toContain('PRIMARY OPTION MENU');
+    }
+  });
+
+  it('asks for each changed file of several screens by its name', async () => {
+    const d = await twoFiles();
+    await d.enter('c file two');
+    await d.send(d.f(9));
+    await d.enter('c file one');
+    await command(d, '=x');
+    expect(d.text).toMatch(/FILE: {4}a\.txt/);
+    await d.enter('s');
+    expect([d.exited, read(d, 'a.txt')]).toEqual([false, 'one a\n']);
+    expect(d.text).toContain('two b');
+    await command(d, '=x');
+    expect(d.text).toMatch(/FILE: {4}b\.txt/);
+    await d.enter('d');
+    expect([d.exited, read(d, 'b.txt')]).toEqual([true, 'file b\n']);
+  });
+
+  it('a panel above the file does not hide the question', async () => {
+    const d = await changed();
+    await command(d, 'keys');
+    await d.send(d.key('BackTab'));
+    await d.enter('=x');
+    expect(d.text).toContain('CONFIRM LEAVE');
+    await d.send(d.key('BackTab'));
+    await d.enter('=x');
+    expect(d.text).toContain('CONFIRM LEAVE');
+    expect(d.exited).toBe(false);
+  });
+
+  it('stays in the editor when saving fails', async () => {
+    const d = await changed();
+    writeFileSync(join(d.dir, 'a.txt'), 'changed by another program\n');
+    await d.send(d.f(3));
+    await d.enter('s');
+    expect(d.exited).toBe(false);
+    expect(d.text).toContain('twXo');
+    expect(d.app.render().alarm).toBe(true);
+    expect(read(d, 'a.txt')).toBe('changed by another program\n');
+    expect(d.app.hasUnsavedChanges()).toBe(true);
+  });
+
+  it('CONFIRM LEAVE NO gives the decision back to AUTOSAVE and CANCEL', async () => {
+    const d = await changed(false);
+    await d.send(d.f(3));
+    expect([d.exited, read(d, 'a.txt')]).toEqual([true, 'one\ntwXo\n']);
+    const e = await changed(false);
+    await command(e, 'cancel');
+    expect([e.exited, read(e, 'a.txt')]).toEqual([true, 'one\ntwo\n']);
+    const f = await changed(false);
+    await command(f, 'autosave off');
+    await command(f, 'end');
+    expect(f.exited).toBe(false);
+    expect(f.text).toContain('DATA CHANGED');
+  });
+
+  it('option 0.1 has the setting, which is on for everybody at first', async () => {
+    const d = new Driver();
+    mkdirSync(d.state.folder, { recursive: true });
+    writeFileSync(join(d.state.folder, 'settings.json'), '{"pfKeys":12}');
+    expect(new StateStore(d.state.folder).settings).toMatchObject({ pfKeys: 12, confirmLeave: true });
+    await d.enter('0.1');
+    expect(d.text).toMatch(/CONFIRM LEAVE {5}===> YES/);
+    for (let i = 0; i < 6; i++) await d.send(d.key('Tab'));
+    await d.send(d.key('EraseEof'), 'no', d.key('Enter'));
+    expect(d.text).toContain('SETTINGS SAVED');
+    expect(new StateStore(d.state.folder).settings.confirmLeave).toBe(false);
+  });
+
+  it.skipIf(!rexx)('a macro is never asked', async () => {
+    for (const [verb, text] of [['end', 'one\ntwXo\n'], ['cancel', 'one\ntwo\n']] as const) {
+      const d = await changed();
+      macro(d, 'OUT', verb);
+      await command(d, 'out');
+      expect([d.exited, read(d, 'a.txt')], verb).toEqual([true, text]);
+    }
+  });
+});
+
 describe.skipIf(process.platform === 'win32')('terminal in option 6', () => {
+  it('SWAP LIST ends a command that ignores Ctrl+C', async () => {
+    const d = new Driver();
+    await d.enter('6');
+    await d.enter('trap "" INT QUIT HUP; echo pid=$$; while :; do sleep 1; done');
+    await until(d, /pid=\d+/);
+    const pid = Number(/pid=(\d+)/.exec(d.text)?.[1]);
+    expect(d.app.commandRunning).toBe(true);
+    d.app.handle({ type: 'control', letter: 'c' });
+    await d.send(d.f(2));
+    await d.enter('swap list');
+    expect(d.text).toMatch(/1 +COMMAND - trap/);
+    await d.send(d.key('Down'), d.key('Down'), 'C', d.key('Enter'));
+    expect(d.text).toContain('NO COMMAND RUNNING');
+    await d.send(d.key('Home'), d.key('Down'), 'C', d.key('Enter'));
+    expect(d.text).toContain('COMMAND STOPPED');
+    await expect.poll(() => { try { process.kill(pid, 0); return true; } catch { return false; } }, { timeout: 8000 }).toBe(false);
+    await expect.poll(() => d.app.commandRunning, { timeout: 8000 }).toBe(false);
+  });
+
   it('bash takes input, and exit goes back to the panel', async () => {
     const d = new Driver();
     await d.enter('6');

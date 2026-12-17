@@ -26,6 +26,13 @@ const DIE_MS = 1000;
 /** Alternate screen, normal cursor and keypad keys, no automatic wrap, mouse, bracketed paste. */
 const ENTER = '\x1b[?1049h\x1b[?1l\x1b>\x1b[?7l\x1b[?1002h\x1b[?1006h\x1b[?2004h';
 const LEAVE = '\x1b[0m\x1b[?2004l\x1b[?1006l\x1b[?1002l\x1b[?7h\x1b[?25h';
+/**
+ * GNU screen and some terminals have no alternate screen, so the last panel stays. The
+ * shell prompt then goes on a new line below it. Elsewhere this has no effect, because
+ * leaving the alternate screen brings back the old text and cursor. Terminals limit the
+ * row to their last one.
+ */
+const BELOW = '\x1b[999;1H\r\n';
 const SAVE_TITLE = '\x1b[22;2t';
 const RESTORE_TITLE = '\x1b[23;2t';
 const KITTY_QUERY = '\x1b[?u';
@@ -118,8 +125,8 @@ class TerminalSession {
     // Kitty keeps its keyboard modes per screen, so they go before the alternate screen.
     const keyboard = this.kitty ? KITTY_OFF : '';
     return this.linuxConsole
-      ? `${LEAVE}\x1b[?0c\x1b[?1049l`
-      : `${keyboard}${LEAVE}\x1b[0 q\x1b[?1049l${RESTORE_TITLE}`;
+      ? `${LEAVE}\x1b[?0c${BELOW}\x1b[?1049l`
+      : `${keyboard}${LEAVE}\x1b[0 q${BELOW}\x1b[?1049l${RESTORE_TITLE}`;
   }
 
   private async leave(): Promise<void> {
