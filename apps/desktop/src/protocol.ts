@@ -52,6 +52,7 @@ export function isInputEvent(v: unknown): v is InputEvent {
   if (!isRecord(v)) return false;
   switch (v['type']) {
     case 'text': case 'paste': return typeof v['text'] === 'string';
+    case 'pasteClipboard': return true;
     case 'key': return typeof v['key'] === 'string' && Object.hasOwn(KEYS, v['key']) && (v['shift'] === undefined || typeof v['shift'] === 'boolean');
     case 'function': return isCount(v['number']) && v['number'] >= 1 && v['number'] <= 24;
     case 'mouse': return (v['action'] === 'down' || v['action'] === 'drag') && isRecord(v['at']) && isCount(v['at']['row']) && isCount(v['at']['col']);

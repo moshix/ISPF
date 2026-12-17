@@ -143,7 +143,7 @@ describe('application', () => {
     writeFileSync(join(d.dir, 'x.txt'), 'one\nNEEDLE here\n');
     await d.enter('6');
     await d.enter('echo hello');
-    await expect.poll(() => d.text, { timeout: 8000 }).toContain('Return code 0');
+    await expect.poll(() => d.text, { timeout: 8000 }).toContain('RETURN CODE 0');
     expect(d.text).toContain('hello');
     await d.enter('=3.14');
     await d.send('needle', d.key('Tab'), d.key('EraseEof'), d.dir, d.key('Enter'));

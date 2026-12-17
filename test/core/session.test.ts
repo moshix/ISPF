@@ -1,5 +1,6 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
+import { frameText } from '@ispf/core';
 import { cmd, lc, open, screen, texts, type } from './helpers.ts';
 
 describe('screen', () => {
@@ -71,6 +72,48 @@ describe('typing and undo', () => {
     expect(texts(s)).toEqual(['held']);
     await s.handle({ type: 'paste', text: 'X\nY' });
     expect(texts(s)).toEqual(['heX', 'Yld']);
+  });
+  it('pastes into the text, never into the line numbers', async () => {
+    const at = async (row: number, text: string, lines = ['one', 'two']): Promise<string[]> => {
+      const s = open(lines);
+      s.render();
+      await s.handle({ type: 'mouse', action: 'down', at: { row, col: 3 } });
+      await s.handle({ type: 'paste', text });
+      expect(frameText(s.render()).slice(2, 4).join()).not.toMatch(/^ 0*[A-Z]/m);
+      return texts(s);
+    };
+    expect(await at(4, 'A\nB\n')).toEqual(['one', 'A', 'B', 'two']);
+    expect(await at(4, 'A\nB')).toEqual(['one', 'A', 'B', 'two']);
+    expect(await at(4, 'A')).toEqual(['one', 'Atwo']);
+    expect(await at(2, 'A\nB')).toEqual(['A', 'B', 'one', 'two']);
+    expect(await at(2, 'A')).toEqual(['A', 'one', 'two']);
+    expect(await at(5, 'A')).toEqual(['one', 'two', 'A']);
+    expect(await at(3, 'A\nB', [])).toEqual(['A', 'B']);
+  });
+  it('pastes several lines into the file from the command line, and one line as a command', async () => {
+    const s = open(['one']);
+    await s.handle({ type: 'paste', text: 'find x' });
+    expect([s.command, texts(s)]).toEqual(['find x', ['one']]);
+    await s.handle({ type: 'paste', text: 'A\nB\n' });
+    expect([s.command, texts(s)]).toEqual(['find x', ['A', 'B', 'one']]);
+    await s.handle({ type: 'edit', action: 'undo' });
+    expect(texts(s)).toEqual(['one']);
+  });
+  it('a selection that starts in the line numbers takes only text', async () => {
+    const s = open(['hello', 'world']);
+    s.render();
+    await s.handle({ type: 'mouse', action: 'down', at: { row: 3, col: 2 } });
+    await s.handle({ type: 'mouse', action: 'drag', at: { row: 3, col: 4 } });
+    expect(s.selectedText()).toBe('');
+    await s.handle({ type: 'mouse', action: 'drag', at: { row: 4, col: 11 } });
+    expect(s.selectedText()).toBe('hello\nwor');
+    await s.handle({ type: 'edit', action: 'copy' });
+    expect(s.host.clips.get('DEFAULT')).toEqual(['hello', 'wor']);
+    expect(texts(s)).toEqual(['hello', 'world']);
+    // Upwards, ending in the numbers.
+    await s.handle({ type: 'mouse', action: 'down', at: { row: 4, col: 11 } });
+    await s.handle({ type: 'mouse', action: 'drag', at: { row: 3, col: 1 } });
+    expect(s.selectedText()).toBe('hello\nwor');
   });
   it('restores the exact buffer for any run of commands', async () => {
     const step = fc.constantFrom('D', 'R2', 'I', 'X', 'UC', ')3', '<', 'TS', 'TF10', 'C/sort', 'C/c a bb all', 'C/x a', 'C/flip', 'C/reset', 'C/f a all');

@@ -45,6 +45,8 @@ export type InputEvent =
   | { readonly type: 'mouse'; readonly action: 'down' | 'drag'; readonly at: Position }
   | { readonly type: 'wheel'; readonly lines: number }
   | { readonly type: 'paste'; readonly text: string }
+  /** Paste what is on the system clipboard, for front ends that do not read it themselves. */
+  | { readonly type: 'pasteClipboard' }
   | { readonly type: 'edit'; readonly action: 'undo' | 'redo' | 'cut' | 'copy' | 'selectAll' }
   /** Ctrl with a small letter or one of `@[\\]^_`. Sent only while `rawKeys` is set. */
   | { readonly type: 'control'; readonly letter: string }

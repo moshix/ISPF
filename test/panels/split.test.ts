@@ -74,6 +74,15 @@ describe('insert mode', () => {
   });
 });
 
+it('pastes the system clipboard into the text', async () => {
+  const d = new Driver();
+  writeFileSync(join(d.dir, 'a.txt'), 'one\n');
+  await d.app.openFile('a.txt');
+  d.clip = 'A\nB\n';
+  await d.send(click(3, 2), { type: 'pasteClipboard' });
+  expect(d.text).toMatch(/000001 A\n 000002 B\n 000003 one/);
+});
+
 describe('split screen', () => {
   it('F2 on the command line opens a full screen, and F9 swaps', async () => {
     const d = new Driver();
@@ -179,7 +188,7 @@ describe.skipIf(process.platform === 'win32')('terminal in option 6', () => {
     await d.enter('echo $((40+2))x');
     await until(d, /^ ?42x/m);
     await d.enter('exit 3');
-    await until(d, /COMMAND ENTRY PANEL|RETURN CODE 3/);
+    await until(d, 'COMMAND ENTRY PANEL');
     expect(d.text).toContain('RETURN CODE 3');
   });
 
@@ -192,7 +201,7 @@ describe.skipIf(process.platform === 'win32')('terminal in option 6', () => {
     await d.enter('2');
     expect(d.text).toContain('EDIT - ENTRY PANEL');
     await until(d, 'finished2');
-    await until(d, 'Return code 0');
+    await until(d, 'RETURN CODE 0');
     expect(d.text).toContain('EDIT - ENTRY PANEL');
   });
 
@@ -207,5 +216,43 @@ describe.skipIf(process.platform === 'win32')('terminal in option 6', () => {
     expect(d.exited).toBe(false);
     d.app.handle({ type: 'control', letter: 'c' });
     await expect.poll(() => { try { process.kill(pid, 0); return true; } catch { return false; } }, { timeout: 8000 }).toBe(false);
+  });
+
+  it('shows output below the command, scrolls it, and takes the next command', async () => {
+    const d = new Driver();
+    await d.enter('6');
+    await d.enter('seq 1 60');
+    await until(d, 'RETURN CODE 0');
+    expect(d.text).toContain('COMMAND ENTRY PANEL');
+    expect(d.text).toMatch(/MORE: -\n/);
+    expect(d.text).toMatch(/^60$/m);
+    await d.send(d.f(7));
+    expect(d.text).toMatch(/MORE: -\+/);
+    expect(d.text).not.toMatch(/^60$/m);
+    await d.send(d.f(8));
+    expect(d.text).toMatch(/^60$/m);
+    await d.enter('echo next; exit 4');
+    await until(d, 'RETURN CODE 4');
+    expect(d.text).toMatch(/^next$/m);
+    expect(d.text).not.toMatch(/^60$/m);
+    await d.send(d.f(12), d.f(12));
+    expect(d.text).toContain('===> seq 1 60');
+    for (const row of d.app.render().lines) expect(row.map((x) => x.text).join('')).toHaveLength(80);
+    for (const [rows, cols] of [[16, 60], [60, 200], [24, 80]] as const) {
+      d.app.resize(rows, cols);
+      expect(d.app.render().lines).toHaveLength(rows);
+    }
+    await d.send(d.f(3));
+    expect(d.text).toContain('PRIMARY OPTION MENU');
+  });
+
+  it('copies selected output', async () => {
+    const d = new Driver();
+    await d.enter('6');
+    await d.enter('echo some words');
+    await until(d, 'RETURN CODE 0');
+    const row = d.text.split('\n').indexOf('some words');
+    await d.send(click(row, 5), { type: 'mouse', action: 'drag', at: { row, col: 9 } });
+    expect(d.app.selectedText()).toBe('words');
   });
 });

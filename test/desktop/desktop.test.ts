@@ -36,6 +36,7 @@ describe('keys', () => {
     expect(keyAction(press('z', { ctrlKey: true }), true)).toBeUndefined();
     expect(keyAction(press('Z', { metaKey: true, shiftKey: true }), true)).toEqual({ type: 'edit', action: 'redo' });
     expect(keyAction(press('я', { code: 'KeyZ', ctrlKey: true }), false)).toEqual(undo);
+    expect(['c', 'x', 'v', 'a'].map((k) => keyAction(press(k, { ctrlKey: true }), true))).toEqual([{ type: 'edit', action: 'copy' }, { type: 'edit', action: 'cut' }, { type: 'pasteClipboard' }, undefined]);
     // AltGr types a character, and paste belongs to the system.
     expect(keyAction(press('z', { ctrlKey: true, altKey: true }), false)).toBeUndefined();
     expect(keyAction(press('v', { metaKey: true }), true)).toBeUndefined();

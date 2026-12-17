@@ -9,7 +9,7 @@ import { EditScreen, type EditServices } from './editscreen.ts';
 import { TOPICS, TOPIC_MENU } from './help.ts';
 import { VERSION } from './version.ts';
 import { FormScreen, ListScreen, note, type ListItem, type Navigator, type Screen } from './screen.ts';
-import { ShellScreen } from './shellscreen.ts';
+import { CommandScreen } from './commandscreen.ts';
 
 const DEFAULT_KEYS: readonly string[] = ['HELP', 'SPLIT', 'END', 'RETURN', 'RFIND', 'RCHANGE', 'UP', 'DOWN', 'SWAP', 'LEFT', 'RIGHT', 'RETRIEVE'];
 const MAX_OUTPUT = 5_000_000;
@@ -195,8 +195,8 @@ export class App implements AppPort, Navigator {
   private split(operand: string, open: boolean): void {
     if (operand && operand !== 'NEW') throw new CommandError('Invalid operand', 'Use SPLIT or SPLIT NEW');
     const { rows } = this.size;
-    // In a terminal panel the cursor belongs to the program, so the window is halved.
-    const row = this.stack.at(-1) instanceof ShellScreen && !this.view ? Math.floor(rows / 2) : this.render().cursor.row;
+    // On the command panel the cursor can belong to a program, so the window is halved.
+    const row = this.stack.at(-1) instanceof CommandScreen && !this.view ? Math.floor(rows / 2) : this.render().cursor.row;
     const inside = row >= MIN_PART && row < rows - MIN_PART;
     const from = this.active;
     let other = this.view?.screens.find((l) => l !== from) ?? (this.previous && this.logicals.includes(this.previous) ? this.previous : this.logicals.find((l) => l !== from));
@@ -267,13 +267,13 @@ export class App implements AppPort, Navigator {
       return;
     }
     this.exited = true;
-    for (const s of this.allScreens) if (s instanceof ShellScreen) s.stop();
+    for (const s of this.allScreens) if (s instanceof CommandScreen) s.stop();
     this.options.onExit();
   }
 
   selectedText(): string {
     const top = this.stack.at(-1);
-    if (top instanceof ShellScreen) return top.selectedText();
+    if (top instanceof CommandScreen) return top.selectedText();
     return top instanceof EditScreen ? top.session.selectedText() : '';
   }
 
@@ -382,7 +382,10 @@ export class App implements AppPort, Navigator {
     if (!event) return;
     const before = this.stack.at(-1);
     try {
-      await before?.handle(event);
+      if (event.type === 'pasteClipboard') {
+        const text = await this.options.clipboard.read();
+        if (text) await before?.handle({ type: 'paste', text });
+      } else await before?.handle(event);
     } catch (e) {
       this.fail(e);
     }
@@ -498,7 +501,7 @@ export class App implements AppPort, Navigator {
         top.flushRecovery();
         if (top.target.path && !top.session.readOnly) this.options.state.clearRecovery(top.target.path);
       }
-      if (top instanceof ShellScreen) top.stop();
+      if (top instanceof CommandScreen) top.stop();
       this.stack.pop();
     }
     if (path === 'X' || (path === 'RETURN' && this.active.direct)) { this.exit(); return; }
@@ -1116,8 +1119,9 @@ export class App implements AppPort, Navigator {
 
   // ---------------------------------------------------- commands and macros
 
+  /** A command does not hold the event queue, so it goes on while another logical screen is used. */
   private commandPanel(): Screen {
-    return this.form({
+    const form = this.form({
       title: 'COMMAND ENTRY PANEL', topic: 'COMMAND', focus: 'line',
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
@@ -1128,37 +1132,27 @@ export class App implements AppPort, Navigator {
         '',
         ` Commands run in ${this.options.cwd}`,
       ],
-      submit: async (form) => {
+      submit: async () => {
         const line = form.get('line');
         if (!line) return;
+        // =3.4 and =X leave the panel from this field too; no system command starts like that.
+        if (/^=[\w.]+$/.test(line)) { await this.jump(line.slice(1).toUpperCase()); return; }
+        screen.remember(line);
         const rexx = /^%(\S+)\s*(.*)$/.exec(line);
         if (rexx) { await this.runProgram(rexx[1]!, rexx[2] ?? ''); return; }
-        this.shell(line);
+        screen.run({ command: line, cwd: this.options.cwd, helper: this.options.helper, env: programEnvironment(), ...this.outputOptions(screen) });
       },
     });
+    const screen = new CommandScreen(form, this);
+    return screen;
   }
 
-  /**
-   * Runs a command, or a shell such as bash, in a terminal panel. It does not hold the event
-   * queue, so it goes on while another logical screen is used.
-   */
-  private shell(command: string): void {
-    const shell = ShellScreen.start({
-      command, cwd: this.options.cwd, helper: this.options.helper, env: programEnvironment(),
-      onCopy: (text) => void this.options.clipboard.write(text).catch((e: unknown) => { shell.message = note('Copy failed', String(e), 'error'); this.options.onChange(); }),
+  /** How the output of option 6 reaches the clipboard and the screen. */
+  private outputOptions(screen: Screen): { onCopy(text: string): void; onChange(): void } {
+    return {
+      onCopy: (text) => void this.options.clipboard.write(text).catch((e: unknown) => { screen.message = note('Copy failed', String(e), 'error'); this.options.onChange(); }),
       onChange: () => { if (!this.exited) this.options.onChange(); },
-      onExit: ({ status, text, fullScreen, interactive }) => {
-        // The user may be in another logical screen by now, or have left this one.
-        const stack = this.logicals.find((l) => l.stack.includes(shell))?.stack;
-        if (this.exited || !stack) return;
-        const quiet = fullScreen || interactive;
-        stack.splice(stack.indexOf(shell), 1, ...(quiet ? [] : [EditScreen.text(`OUTPUT - ${command.slice(0, 40)}`, [...text, '', status], this.services)]));
-        const top = stack.at(-1);
-        if (quiet && top) top.message = note(status.replace(/^\*+ */, ''), `${command}: ${status}`);
-        this.options.onChange();
-      },
-    }, this);
-    this.push(shell);
+    };
   }
 
   private async runProgram(name: string, args: string): Promise<void> {
@@ -1188,6 +1182,8 @@ export class App implements AppPort, Navigator {
     this.output = [];
     this.outputSize = 0;
     if (!lines.length) return;
+    const top = this.stack.at(-1);
+    if (top instanceof CommandScreen) { top.show(lines, this.outputOptions(top)); return; }
     this.push(EditScreen.text('REXX OUTPUT', lines, this.services));
   }
 

@@ -840,6 +840,11 @@ export class EditSession {
       this.place(row, col);
       return;
     }
+    // A selection that starts in the line numbers begins at the start of that line's text.
+    const leaves = col >= TEXT_COL || (row > 1 && row !== this.screenPosition().row);
+    if (this.cursor.zone === 'lc' && leaves && this.store.at(this.cursorIndex())) {
+      this.cursor = { zone: 'text', id: this.cursor.id, col: this.left };
+    }
     if (this.cursor.zone === 'text') this.anchor ??= { id: this.cursor.id, col: this.cursor.col };
     if (this.anchor) this.place(Math.max(2, row), Math.max(TEXT_COL, col));
   }
@@ -1140,7 +1145,9 @@ export class EditSession {
   private pasteText(text: string): void {
     const parts = text.replace(/\r\n?/g, '\n').split('\n');
     if (this.cursor.zone !== 'text') {
-      this.type_((parts[0] ?? '').replace(/\t/g, ' '));
+      // One line is a command for the command line; everything else is text for the file.
+      if (this.cursor.zone !== 'lc' && parts.length === 1) this.type_(text.replace(/\t/g, ' '));
+      else this.pasteAtLine(text, parts);
       return;
     }
     if (parts.length === 1) {
@@ -1167,6 +1174,33 @@ export class EditSession {
     else this.show(index + add.length, this.store.at(index + add.length)?.text.length ?? 0);
   }
 
+  /**
+   * Pastes with the cursor in the line numbers or on the command line. The text goes to the
+   * line of the cursor, or to the first one on the screen, and never into the line numbers.
+   */
+  private pasteAtLine(text: string, parts: string[]): void {
+    if (this.readOnly) { this.alarm = true; return; }
+    this.layout = this.buildLayout();
+    let index: number;
+    if (this.cursor.zone !== 'lc') index = this.layout.find((r) => r.type === 'line' || r.type === 'excluded')?.index ?? 0;
+    else if (this.cursor.id === TOP_ID) index = 0;
+    else if (this.cursor.id === BOTTOM_ID) index = this.store.length;
+    else index = this.cursorIndex();
+    const line = this.store.at(index);
+    const onLine = this.cursor.id !== TOP_ID && line && !line.excluded;
+    // A new or empty line takes the text itself, and one piece of text goes to the start of the line.
+    if (onLine && (line.kind === 'insert' || (line.kind === 'data' && (parts.length === 1 || !line.text.trim())))) {
+      this.cursor = { zone: 'text', id: line.id, col: 0 };
+      this.pasteText(text);
+      return;
+    }
+    this.checkpoint('');
+    if (parts.length > 1 && !parts.at(-1)) parts.pop();
+    this.store.splice(index, 0, parts.map((p) => this.store.make(p)));
+    const last = index + parts.length - 1;
+    this.show(last, parts.at(-1)?.length ?? 0);
+  }
+
   private async editAction(action: 'undo' | 'redo' | 'cut' | 'copy' | 'selectAll'): Promise<void> {
     switch (action) {
       case 'undo': if (!this.undo(false)) this.setMessage('No more to undo'); break;
@@ -1174,8 +1208,12 @@ export class EditSession {
       case 'copy':
       case 'cut': {
         const text = this.selectedText();
-        if (!text) return;
+        if (!text) {
+          this.setMessage('Nothing selected', 'Select text with the mouse or with Shift and the arrow keys first');
+          break;
+        }
         await this.host.clipboardWrite('DEFAULT', text.split('\n'));
+        if (action === 'copy') this.setMessage('Text copied');
         if (action === 'cut') this.deleteSelection();
         break;
       }

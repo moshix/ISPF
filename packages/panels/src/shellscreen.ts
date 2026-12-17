@@ -213,7 +213,7 @@ export class ShellScreen implements Screen {
   private stopTimer: NodeJS.Timeout | undefined;
   private selection: { readonly from: Anchor; readonly to: Anchor; readonly dragged: boolean } | undefined;
 
-  private constructor(private readonly options: ShellOptions, private readonly nav: Navigator) {
+  private constructor(private readonly options: ShellOptions, private readonly nav: Navigator, lines?: readonly string[]) {
     this.heading = options.command.trim();
     const { terminal } = this;
     // Answers to questions of the program, such as the cursor position.
@@ -222,6 +222,12 @@ export class ShellScreen implements Screen {
       if (buffer.type === 'alternate') this.fullScreen = true;
       this.clearSelection();
     });
+    if (lines) {
+      this.ended = true;
+      const clean = lines.map((l) => l.replace(/[\x00-\x08\x0a-\x1f\x7f-\x9f]/g, ' '));
+      terminal.write(clean.join('\r\n'), () => options.onChange());
+      return;
+    }
     this.launch();
     setTimeout(() => this.begin(), START_MS);
   }
@@ -230,8 +236,32 @@ export class ShellScreen implements Screen {
     return new ShellScreen(options, nav);
   }
 
+  /** Lines without a program, to scroll through and copy from. */
+  static text(lines: readonly string[], options: Pick<ShellOptions, 'onCopy' | 'onChange'>, nav: Navigator): ShellScreen {
+    return new ShellScreen({ ...options, command: '', cwd: '', helper: '', env: {}, onExit: () => undefined }, nav, lines);
+  }
+
   get running(): boolean {
     return !this.ended;
+  }
+
+  /** A shell to type in, or a program that has used the whole screen. */
+  get wholeScreen(): boolean {
+    return this.fullScreen || isShell(this.options.command);
+  }
+
+  get height(): number {
+    return this.terminal.rows;
+  }
+
+  scroll(lines: number): void {
+    this.terminal.scrollLines(lines);
+  }
+
+  /** `-` when there are lines above the visible ones, `+` when there are some below. */
+  get more(): string {
+    const { viewportY, baseY } = this.terminal.buffer.active;
+    return `${viewportY > 0 ? '-' : ''}${viewportY < baseY ? '+' : ''}`;
   }
 
   // ---------------------------------------------------------------- program

@@ -73,6 +73,11 @@ export function keyAction(e: KeyPress, mac: boolean, raw = false): KeyAction | u
   // AltGr reports Ctrl+Alt on Windows and types a character, so Alt rules a shortcut out.
   const command = mac ? e.metaKey && !e.ctrlKey && !e.altKey : e.ctrlKey && !e.metaKey && !e.altKey;
   if (command) return shortcut(e, letter);
+  // Ctrl+C, X and V work on a Mac too, for hands that are used to other systems.
+  if (mac && e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (letter === 'v') return { type: 'pasteClipboard' };
+    if (letter === 'c' || letter === 'x') return shortcut(e, letter);
+  }
   if (e.ctrlKey || e.metaKey || e.altKey) return undefined;
 
   const fn = /^F(\d{1,2})$/.exec(e.key);
