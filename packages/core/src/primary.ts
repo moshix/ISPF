@@ -1,0 +1,818 @@
+import { destinationIndex } from './linecmd.ts';
+import { hiliteLanguage } from './hilite.ts';
+import { profileLines } from './profile.ts';
+import {
+  CommandError, compile, nextHit, previousHit, replaceHit, replacement,
+  type Columns, type Context, type Direction, type Hit, type SearchString, type StringType,
+} from './search.ts';
+import type { EditSession, FindState } from './session.ts';
+import type { EditLine } from './store.ts';
+
+export interface Token {
+  readonly text: string;
+  readonly quoted: boolean;
+  readonly type: StringType;
+}
+
+const TYPES = /^(RC|[CTXPR])$/i;
+
+/** Splits operands on blanks and commas. Quoted strings may carry a type before or after. */
+export function tokenize(text: string): Token[] {
+  const out: Token[] = [];
+  let i = 0;
+  while (i < text.length) {
+    if (/[\s,]/.test(text.charAt(i))) { i++; continue; }
+    const open = /^(RC|[CTXPR])?(['"])/i.exec(text.slice(i, i + 3));
+    if (open) {
+      const q = open[2]!;
+      const start = i + open[0].length;
+      let type = open[1]?.toUpperCase() ?? '';
+      // The closing quote is the first one followed by a delimiter or a type letter.
+      let end = start;
+      let after = '';
+      for (; end < text.length; end++) {
+        if (text.charAt(end) !== q) continue;
+        const m = /^(RC|[CTXPR])?(?=[\s,]|$)/i.exec(text.slice(end + 1, end + 4));
+        if (m) { after = m[1] ?? ''; break; }
+      }
+      if (end >= text.length) throw new CommandError('Unmatched quote', `The string that starts with ${q} has no closing quote`);
+      if (after && !type) type = after.toUpperCase();
+      out.push({ text: text.slice(start, end), quoted: true, type: TYPES.test(type) ? (type as StringType) : 'plain' });
+      i = end + 1 + after.length;
+      continue;
+    }
+    const word = /^[^\s,]+/.exec(text.slice(i))?.[0] ?? '';
+    out.push({ text: word, quoted: false, type: 'plain' });
+    i += word.length;
+  }
+  return out;
+}
+
+/** Splits stacked commands. Unlike ISPF, a delimiter inside quotes is kept as text. */
+export function splitCommands(text: string, delimiter: string): string[] {
+  if (!delimiter) return [text];
+  const out: string[] = [];
+  let quote = '';
+  let current = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text.charAt(i);
+    if (quote) {
+      if (ch === quote) quote = '';
+    } else if (ch === "'" || ch === '"') {
+      if (/(^|[\s,]|[\s,][CTXPR]|[\s,]RC)$/i.test(current) && text.indexOf(ch, i + 1) > 0) quote = ch;
+    } else if (ch === delimiter) {
+      out.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  out.push(current);
+  return out.map((c) => c.trim()).filter(Boolean);
+}
+
+const ALIASES: Readonly<Record<string, string>> = {
+  F: 'FIND', C: 'CHANGE', CHA: 'CHANGE', CHG: 'CHANGE', X: 'EXCLUDE', EX: 'EXCLUDE', EXC: 'EXCLUDE', EXCLUDED: 'EXCLUDE',
+  L: 'LOCATE', LOC: 'LOCATE', RES: 'RESET', DEL: 'DELETE', PR: 'PROFILE', PRO: 'PROFILE', PROF: 'PROFILE',
+  BOUND: 'BOUNDS', BNDS: 'BOUNDS', BND: 'BOUNDS', TAB: 'TABS', HI: 'HILITE', HILIGHT: 'HILITE', NULL: 'NULLS', NUL: 'NULLS', COL: 'COLS',
+  CRE: 'CREATE', REP: 'REPLACE', REPL: 'REPLACE', CAN: 'CANCEL', REC: 'RECOVERY', SUB: 'SUBMIT', NUM: 'NUMBER', REN: 'RENUM', SETU: 'SETUNDO', DEF: 'DEFINE',
+};
+const DIRECTIONS = new Set(['NEXT', 'PREV', 'FIRST', 'LAST', 'ALL']);
+const CONTEXTS: Readonly<Record<string, Context>> = {
+  CHARS: 'CHARS', CHAR: 'CHARS', PREFIX: 'PREFIX', PRE: 'PREFIX', SUFFIX: 'SUFFIX', SUF: 'SUFFIX', WORD: 'WORD',
+};
+const LATER = new Set(['COMPARE', 'HIDE', 'MOVE', 'NUMBER', 'RENUM', 'UNNUMBER', 'SUBMIT', 'EDIT', 'VIEW', 'BROWSE', 'MODEL', 'NOTES', 'EDITSET']);
+/** Commands that the application handles through the host. */
+const APPLICATION = new Set(['RETURN', 'THEME', 'KEYS', 'RECOVER', 'SPLIT', 'SWAP', 'START']);
+const IGNORED = new Set(['PACK', 'LEVEL', 'VERSION', 'STATS', 'AUTOLIST', 'AUTONUM', 'NOTE', 'SETUNDO', 'NONUMBER', 'SOURCE', 'LF']);
+
+type Handler = (s: EditSession, args: string, tokens: readonly Token[]) => Promise<number> | number;
+
+export async function executePrimary(s: EditSession, command: string, builtinOnly = false): Promise<number> {
+  s.compiled = compiledFind;
+  const m = /^(\S+)\s*([^]*)$/.exec(command.trim());
+  if (!m) return 0;
+  let verb = (m[1] ?? '').toUpperCase();
+  const args = (m[2] ?? '').trimEnd();
+  if (verb === 'BUILTIN') return executePrimary(s, args, true);
+  const outside = await s.host.command?.(s, verb, args);
+  if (outside !== undefined) return outside;
+  let macroOnly = verb.startsWith('%');
+  if (macroOnly) verb = verb.slice(1);
+  if (!builtinOnly) {
+    // DEFINE can stand in front of any command name; an alias leads to its target.
+    for (let i = 0; i < 10; i++) {
+      const d = s.definitions.get(verb)?.at(-1);
+      if (!d) break;
+      if (d.kind === 'NOP') return 0;
+      if (d.kind === 'DISABLED') throw new CommandError('Command disabled', `${verb} has been disabled by DEFINE`);
+      if (d.kind === 'MACRO') { macroOnly = true; verb = d.target; break; }
+      verb = d.target;
+    }
+  }
+  if (!macroOnly) {
+    const name = ALIASES[verb] ?? verb;
+    const handler = HANDLERS[name];
+    if (handler) return handler(s, args, ['MACRO', 'DEFINE'].includes(name) ? [] : tokenize(args));
+    if (IGNORED.has(name)) return 0;
+    if (LATER.has(name)) throw new CommandError('Not available yet', `${name} is planned for a later release`);
+  }
+  if (!builtinOnly) {
+    const rc = await s.host.runMacro(s, verb, args);
+    if (rc !== undefined) return rc;
+  }
+  throw new CommandError('Invalid command', `"${verb}" is not an edit command or a macro in the macro library`);
+}
+
+/** True when the command is not built in, so a macro may handle it. */
+export function isMacroName(s: EditSession, command: string): boolean {
+  let verb = /^\S+/.exec(command.trim())?.[0]?.toUpperCase() ?? '';
+  if (!verb || verb === 'BUILTIN' || verb.startsWith('=')) return false;
+  for (let i = 0; i < 10; i++) {
+    const d = s.definitions.get(verb)?.at(-1);
+    if (!d) break;
+    if (d.kind !== 'ALIAS') return d.kind === 'MACRO';
+    verb = d.target;
+  }
+  const name = ALIASES[verb] ?? verb;
+  return verb.startsWith('%') || !(name in HANDLERS || IGNORED.has(name) || LATER.has(name) || APPLICATION.has(name));
+}
+
+/** True for a RESET of line commands, and for CANCEL. */
+export function clearsLineCommands(command: string): boolean {
+  const [verb = '', ...words] = command.toUpperCase().split(/\s+/);
+  const name = ALIASES[verb] ?? verb;
+  return name === 'CANCEL' || (name === 'RESET' && (!words.length || words.some((w) => ['ALL', 'COMMAND', 'COM'].includes(w))));
+}
+
+// ------------------------------------------------------------------ labels
+
+/** Array index of a label or line number, or -1. Macro labels are looked up outward by level. */
+export function resolveLine(s: EditSession, ref: string): number {
+  const { store } = s;
+  if (/^\d+$/.test(ref)) return Number(ref) === 0 ? -1 : store.dataAt(Number(ref));
+  const name = ref.toUpperCase();
+  const system = s.macroLabels.get(name);
+  if (system !== undefined) return store.indexOf(system);
+  if (name === '.ZFIRST' || name === '.ZF') return store.dataAt(1);
+  if (name === '.ZLAST' || name === '.ZL') return store.dataAt(store.dataCount);
+  if (name === '.ZCSR') {
+    const at = s.cursorIndex();
+    if (at < 0) return s.firstDisplayedData();
+    return store.dataAt(Math.max(1, store.numberAt(at)));
+  }
+  let best = -1;
+  let level = -1;
+  store.lines.forEach((l, i) => {
+    for (const x of l.labels ?? []) if (x.name === name && x.level <= s.macroLevel && x.level > level) { best = i; level = x.level; }
+  });
+  return best;
+}
+
+function needLine(s: EditSession, ref: string): number {
+  const i = resolveLine(s, ref);
+  if (i < 0) throw new CommandError('Undefined label', `Label or line ${ref} does not exist`);
+  return i;
+}
+
+export function rangeOf(s: EditSession, labels: readonly string[], single = false): [number, number] {
+  if (!labels.length) return [0, s.store.length - 1];
+  if (single && labels.length === 1) { const i = needLine(s, labels[0]!); return [i, i]; }
+  if (labels.length !== 2) throw new CommandError('Put in two labels', 'A range needs two labels; repeat the label for one line');
+  const a = needLine(s, labels[0]!);
+  const b = needLine(s, labels[1]!);
+  return a <= b ? [a, b] : [b, a];
+}
+
+// ---------------------------------------------------- find, change, exclude
+
+export function parseFind(s: EditSession, tokens: readonly Token[], verb: FindState['verb']): FindState {
+  const strings: SearchString[] = [];
+  const wanted = verb === 'CHANGE' ? 2 : 1;
+  const numbers: number[] = [];
+  const labels: string[] = [];
+  let dir: Direction = 'NEXT';
+  let context: Context = 'CHARS';
+  let excluded: 'X' | 'NX' | undefined;
+  for (const t of tokens) {
+    const up = t.text.toUpperCase();
+    const ctx = CONTEXTS[up];
+    if (t.quoted) strings.push(t);
+    else if (DIRECTIONS.has(up)) dir = up as Direction;
+    else if (ctx) context = ctx;
+    else if ((up === 'X' || up === 'EX' || up === 'NX') && verb !== 'EXCLUDE') excluded = up === 'NX' ? 'NX' : 'X';
+    else if (/^\.[A-Z]+$/.test(up)) labels.push(up);
+    else if (up === '*') {
+      const previous = strings.length === 0 ? s.find?.from : s.find?.to;
+      if (!previous) throw new CommandError('No previous string', 'An asterisk reuses the previous string, and there is none');
+      strings.push(previous);
+    } else if (/^\d+$/.test(up) && strings.length >= wanted) numbers.push(Number(up));
+    else strings.push(t);
+  }
+  if (strings.length > wanted) throw new CommandError('Too many operands', 'Put quotes around a string that contains blanks or a keyword');
+  const from = strings[0];
+  if (!from) throw new CommandError('Enter a string', `${verb} needs a string to look for`);
+  const to = strings[1];
+  if (verb === 'CHANGE' && !to) throw new CommandError('Enter a change string', 'CHANGE needs two strings');
+  if (numbers.length > 2 || numbers[0] === 0 || (numbers[1] !== undefined && numbers[1] < numbers[0]!)) throw new CommandError('Invalid columns', 'Give one start column, or a first and last column');
+  if (labels.length === 1) throw new CommandError('Put in two labels', 'A range needs two labels; repeat the label for one line');
+  const columns: Columns | undefined = numbers.length
+    ? { start: numbers[0]! - 1, end: numbers[1] ?? Infinity, exact: numbers.length === 1 }
+    : undefined;
+  return {
+    from, verb, dir, context,
+    ...(to ? { to } : {}), ...(columns ? { columns } : {}), ...(excluded ? { excluded } : {}),
+    ...(labels.length === 2 ? { range: [labels[0]!, labels[1]!] as const } : {}),
+  };
+}
+
+let lastCompiled: { f: FindState; re: RegExp } | undefined;
+function compiledFind(this: EditSession, f: FindState): { re: RegExp; cols: Columns } {
+  if (lastCompiled?.f !== f) lastCompiled = { f, re: compile(f.from, f.context) };
+  return { re: lastCompiled.re, cols: f.columns ?? { start: this.bounds.left, end: this.bounds.right, exact: false } };
+}
+
+const describe = (f: FindState): string => `${f.context} '${f.from.text}'`;
+
+/** Finds the next place from the cursor, or undefined at the end of the data. */
+function locateHit(s: EditSession, f: FindState, fromEdge: boolean): { index: number; hit: Hit } | undefined {
+  const { re, cols } = s.compiled(f);
+  const [a, b] = rangeOf(s, f.range ?? []);
+  const { store } = s;
+  const usable = (l: EditLine | undefined): l is EditLine =>
+    l?.kind === 'data' && (f.excluded === undefined || (f.excluded === 'X') === !!l.excluded) && !(f.verb === 'EXCLUDE' && l.excluded);
+  const at = s.cursorIndex();
+  const inText = s.cursor.zone === 'text' && at >= 0;
+  const backward = f.dir === 'PREV' || f.dir === 'LAST';
+  if (!backward) {
+    const edge = fromEdge || f.dir === 'FIRST';
+    const start = edge ? a : Math.max(a, at >= 0 ? at : Math.max(0, s.top));
+    for (let i = start; i <= b; i++) {
+      const line = store.at(i);
+      if (!usable(line)) continue;
+      // FIND continues after the cursor. CHANGE may act on the string under it.
+      const col = !edge && inText && i === at ? s.cursor.col + (f.verb === 'CHANGE' || s.lastWasChange ? 0 : 1) : 0;
+      const hit = nextHit(re, line.text, col, cols);
+      if (hit) return { index: i, hit };
+    }
+    return undefined;
+  }
+  const edge = fromEdge || f.dir === 'LAST';
+  const start = edge ? b : Math.min(b, at >= 0 ? at : b);
+  for (let i = start; i >= a; i--) {
+    const line = store.at(i);
+    if (!usable(line)) continue;
+    const before = !edge && inText && i === at ? s.cursor.col + (f.verb === 'CHANGE' ? 1 : 0) : Infinity;
+    const hit = previousHit(re, line.text, before, cols);
+    if (hit) return { index: i, hit };
+  }
+  return undefined;
+}
+
+/** Changes one match. False means the result did not fit and the line was flagged. */
+function changeAt(s: EditSession, f: FindState, index: number, hit: Hit): number | undefined {
+  const line = s.store.at(index);
+  if (!line || !f.to) return undefined;
+  let to = replacement(f.to, line.text.slice(hit.start, hit.end));
+  if (s.profile.caps && f.to.type === 'plain') to = to.toUpperCase();
+  const right = Math.min(s.bounds.right, f.columns && !f.columns.exact ? f.columns.end : Infinity);
+  const text = replaceHit(line.text, hit, to, right);
+  if (text === undefined) {
+    s.store.update(index, { flag: 'ERR', excluded: false });
+    return undefined;
+  }
+  s.store.update(index, { text, flag: 'CHG', excluded: false });
+  return hit.start + to.length;
+}
+
+export function runFind(s: EditSession, f: FindState, repeat = false): number {
+  const { re, cols } = s.compiled(f);
+  if (f.verb !== 'SEEK') {
+    s.find = f;
+    s.highlightFind = f.verb !== 'EXCLUDE';
+  }
+  const setCounts = (hits: number, lines: number, errors = 0): void => {
+    if (f.verb === 'CHANGE') s.changeCounts = [hits, errors];
+    else if (f.verb === 'EXCLUDE') s.excludeCounts = [hits, lines];
+    else if (f.verb === 'SEEK') s.seekCounts = [hits, lines];
+    else s.findCounts = [hits, lines];
+  };
+  const verbed = f.verb === 'CHANGE' ? 'changed' : f.verb === 'EXCLUDE' ? 'excluded' : 'found';
+  const none = (): number => {
+    setCounts(0, 0);
+    s.setMessage(`No ${describe(f)} found`, `${describe(f)} was not found in the lines and columns searched`, 'warning');
+    return 4;
+  };
+
+  if (f.dir === 'ALL' && !repeat) {
+    const [a, b] = rangeOf(s, f.range ?? []);
+    let hits = 0;
+    let lines = 0;
+    let errors = 0;
+    let first: [number, number] | undefined;
+    for (let i = a; i <= b; i++) {
+      const line = s.store.at(i);
+      if (line?.kind !== 'data') continue;
+      if (f.excluded && (f.excluded === 'X') !== !!line.excluded) continue;
+      let found = 0;
+      let text = line.text;
+      for (let h = nextHit(re, text, 0, cols); h; ) {
+        first ??= [i, h.start];
+        if (f.verb === 'CHANGE') {
+          const end = changeAt(s, f, i, h);
+          if (end === undefined) { errors++; h = nextHit(re, text, h.end, cols); continue; }
+          text = s.store.at(i)?.text ?? '';
+          found++;
+          h = nextHit(re, text, end, cols);
+        } else {
+          found++;
+          h = nextHit(re, text, h.end, cols);
+        }
+      }
+      if (!found) continue;
+      hits += found;
+      lines++;
+      if (f.verb === 'EXCLUDE') s.store.update(i, { excluded: true });
+      else if (f.verb === 'FIND') s.store.update(i, { excluded: false });
+    }
+    if (!hits && !errors) return none();
+    setCounts(hits, lines, errors);
+    if (first && f.verb !== 'EXCLUDE') s.show(first[0], first[1]);
+    s.lastWasChange = false;
+    if (errors) s.setMessage(`Error - ${describe(f)}`, `${hits} changed; ${errors} did not fit and are marked ==ERR>`, 'error');
+    else s.setMessage(`${hits} ${describe(f)}`, `${describe(f)} was ${verbed} ${hits} times on ${lines} lines`);
+    return errors ? 8 : 0;
+  }
+
+  // After "bottom reached", the next repeat starts again from the other end.
+  const wrap = repeat && s.wrapPending;
+  s.wrapPending = false;
+  // A repeat of FIRST, LAST or ALL moves on from the cursor instead of starting over.
+  const search: FindState = repeat && f.dir !== 'PREV' && f.dir !== 'NEXT' ? { ...f, dir: f.dir === 'LAST' ? 'PREV' : 'NEXT' } : f;
+  const found = locateHit(s, search, wrap);
+  if (!found) {
+    const anywhere = !wrap && (search.dir === 'NEXT' || search.dir === 'PREV') && locateHit(s, search, true);
+    if (!anywhere) return none();
+    s.wrapPending = true;
+    setCounts(0, 0);
+    const edge = search.dir === 'PREV' ? 'Top' : 'Bottom';
+    s.setMessage(`* ${edge} of data reached *`, `Press the repeat key again to continue from the ${edge === 'Top' ? 'bottom' : 'top'}`, 'warning');
+    return 4;
+  }
+  const { index, hit } = found;
+  s.lastWasChange = f.verb === 'CHANGE';
+  if (f.verb === 'CHANGE') {
+    const end = changeAt(s, f, index, hit);
+    s.show(index, end ?? hit.start);
+    setCounts(end === undefined ? 0 : 1, 1, end === undefined ? 1 : 0);
+    if (end === undefined) {
+      s.setMessage(`Error - ${describe(f)}`, 'The changed line does not fit and is marked ==ERR>', 'error');
+      return 8;
+    }
+  } else if (f.verb === 'EXCLUDE') {
+    const line = s.store.at(index);
+    s.store.update(index, { excluded: true });
+    if (line) s.cursor = { zone: 'text', id: line.id, col: hit.start };
+    setCounts(1, 1);
+  } else {
+    if (f.verb === 'FIND') s.store.update(index, { excluded: false });
+    s.show(index, hit.start);
+    setCounts(1, 1);
+  }
+  s.setMessage(`${describe(f)} ${verbed}`);
+  return 0;
+}
+
+// ---------------------------------------------------------- other commands
+
+const labelsIn = (tokens: readonly Token[]): string[] => tokens.filter((t) => !t.quoted && t.text.startsWith('.') && /^\.[A-Za-z]+$/.test(t.text)).map((t) => t.text.toUpperCase());
+const wordsIn = (tokens: readonly Token[]): string[] => tokens.filter((t) => !t.quoted && !/^\.[A-Za-z]+$/.test(t.text)).map((t) => t.text.toUpperCase());
+
+function writable(s: EditSession): void {
+  if (s.readOnly) throw new CommandError('Read only', 'This command cannot be used in browse');
+}
+
+function onOff(words: readonly string[], now: boolean): boolean {
+  if (words.includes('OFF')) return false;
+  if (words.includes('ON') || !words.length) return true;
+  throw new CommandError('Invalid operand', `Use ON or OFF (now ${now ? 'ON' : 'OFF'})`);
+}
+
+/** ON/OFF settings that are part of the profile. */
+const toggle = (key: 'caps' | 'hex' | 'nulls' | 'tabs' | 'recovery'): Handler => (s, _a, tokens) => {
+  const words = wordsIn(tokens).filter((w) => !['STD', 'ALL', 'VERT', 'DATA', 'WARN', 'NOWARN', 'SUSP'].includes(w));
+  s.profile[key] = onOff(words, s.profile[key]);
+  s.saveProfile();
+  return 0;
+};
+
+/** Lines named by labels, else by C/CC or M/MM marks. Clears marks that it uses. */
+function takeLines(s: EditSession, tokens: readonly Token[]): { lines: EditLine[]; move: boolean; explicit: boolean } {
+  const words = wordsIn(tokens);
+  const labels = labelsIn(tokens);
+  const filter = (l: EditLine): boolean => l.kind === 'data' && !(words.includes('X') && !l.excluded) && !(words.includes('NX') && !!l.excluded);
+  if (labels.length) {
+    const [a, b] = rangeOf(s, labels);
+    return { lines: s.store.lines.slice(a, b + 1).filter(filter), move: false, explicit: true };
+  }
+  const { source } = s.marks;
+  if (source) {
+    const set = new Set(source.ids);
+    for (const k of source.keys) s.lineCommands.delete(k);
+    s.marks = {};
+    return { lines: s.store.lines.filter((l) => set.has(l.id) && filter(l)), move: source.move, explicit: true };
+  }
+  return { lines: s.store.lines.filter(filter), move: false, explicit: false };
+}
+
+function removeLines(s: EditSession, lines: readonly EditLine[]): void {
+  const gone = new Set(lines.map((l) => l.id));
+  s.store.replaceAll(s.store.lines.filter((l) => !gone.has(l.id)));
+}
+
+/** Where COPY and PASTE put lines: AFTER/BEFORE a label, an A/B mark, or an empty file. */
+function takeDestination(s: EditSession, tokens: readonly Token[]): { index: number; rest: Token[] } {
+  const rest = [...tokens];
+  const w = rest.findIndex((t) => !t.quoted && /^(AFTER|BEFORE)$/i.test(t.text));
+  if (w >= 0) {
+    const label = rest[w + 1]?.text;
+    if (!label) throw new CommandError('Enter a label', 'AFTER and BEFORE need a label');
+    const after = rest[w]?.text.toUpperCase() === 'AFTER';
+    rest.splice(w, 2);
+    // Line 0 is the top of the data; PROCESS DEST gives it for an A on the top marker.
+    if (after && (label === '0' || s.macroLabels.get(label.toUpperCase()) === 0)) return { index: 0, rest };
+    return { index: needLine(s, label) + (after ? 1 : 0), rest };
+  }
+  const { dest } = s.marks;
+  if (dest) {
+    s.lineCommands.delete(dest.key);
+    s.marks = {};
+    return { index: destinationIndex(s, dest.id, dest.after), rest };
+  }
+  if (!s.store.dataCount) return { index: 0, rest };
+  throw new CommandError('Enter "A" or "B" line cmd', 'Mark the destination with an A or B line command, or use AFTER or BEFORE with a label');
+}
+
+function addTexts(s: EditSession, index: number, texts: readonly string[]): void {
+  const limit = s.profile.lrecl;
+  // Text that is too long for fixed-length records is kept and flagged, never cut.
+  const add = texts.map((t) => s.store.make(t, 'data', limit && t.length > limit ? { flag: 'ERR' } : {}));
+  s.store.splice(index, 0, add);
+  if (add.length && !s.isVisible(index)) s.show(index, 0);
+  else if (add[0]) s.cursor = { zone: 'lc', id: add[0].id, col: 0 };
+}
+
+const closeSession = (s: EditSession, how: NonNullable<EditSession['closed']>): number => {
+  s.saveProfile();
+  s.closed = how;
+  return 0;
+};
+
+const scrollBy = (direction: 'UP' | 'DOWN' | 'LEFT' | 'RIGHT'): Handler => (s, args) => {
+  const moved = s.scroll(direction, args.trim());
+  return !moved && (direction === 'UP' || direction === 'DOWN') ? 2 : 0;
+};
+
+const createOrReplace = (mode: 'create' | 'replace'): Handler => async (s, _a, tokens) => {
+  const name = tokens.find((t) => t.quoted || !/^\.[A-Za-z]+$/.test(t.text))?.text;
+  if (!name) throw new CommandError('Enter a file name', `${mode.toUpperCase()} needs a member name or a file path`);
+  const others = tokens.filter((t) => t.text !== name);
+  const { lines, move, explicit } = takeLines(s, others);
+  if (!explicit) throw new CommandError('Enter line commands', 'Mark the lines with C, CC, M or MM, or give two labels');
+  await s.host.writeText(name, lines.map((l) => l.text), mode, s);
+  if (move) { writable(s); removeLines(s, lines); }
+  s.setMessage(`${name} ${mode === 'create' ? 'created' : 'replaced'}`, `${lines.length} lines were written to ${name}`);
+  return 0;
+};
+
+const LOCATE_KINDS: Readonly<Record<string, (l: EditLine) => boolean>> = {
+  CHG: (l) => l.flag === 'CHG', CHANGE: (l) => l.flag === 'CHG', ERR: (l) => l.flag === 'ERR', ERROR: (l) => l.flag === 'ERR',
+  X: (l) => !!l.excluded, EX: (l) => !!l.excluded, EXCLUDED: (l) => !!l.excluded, LAB: (l) => !!l.labels, LABEL: (l) => !!l.labels,
+  SPE: (l) => l.kind !== 'data', SPECIAL: (l) => l.kind !== 'data', INFOLINE: (l) => l.kind === 'info', MSGLINE: (l) => l.kind === 'msg', NOTELINE: (l) => l.kind === 'note',
+};
+
+const HANDLERS: Readonly<Record<string, Handler>> = {
+  FIND: (s, _a, t) => runFind(s, parseFind(s, t, 'FIND')),
+  SEEK: (s, _a, t) => runFind(s, parseFind(s, t, 'SEEK')),
+  CHANGE: (s, _a, t) => { writable(s); return runFind(s, parseFind(s, t, 'CHANGE')); },
+  EXCLUDE: (s, _a, t) => {
+    const words = wordsIn(t);
+    const labels = labelsIn(t);
+    // EXCLUDE ALL hides every line without searching.
+    if (words.length === 1 && words[0] === 'ALL' && !t.some((x) => x.quoted)) {
+      const [a, b] = rangeOf(s, labels);
+      let n = 0;
+      for (let i = a; i <= b; i++) if (s.store.at(i)?.kind === 'data') { s.store.update(i, { excluded: true }); n++; }
+      s.excludeCounts = [n, n];
+      if (!labels.length) { s.top = -1; s.cursor = { zone: 'cmd', id: 0, col: 0 }; s.setMessage(n ? 'All lines excluded' : 'No lines excluded'); }
+      return 0;
+    }
+    return runFind(s, parseFind(s, t, 'EXCLUDE'));
+  },
+  RFIND: (s, _a, t) => {
+    if (t.length) { const f = parseFind(s, t, 'FIND'); return runFind(s, f); }
+    if (!s.find) throw new CommandError('Enter a FIND command', 'There is no previous string to repeat');
+    const { to: _to, ...rest } = s.find;
+    const f: FindState = s.find.verb === 'EXCLUDE' ? s.find : { ...rest, verb: 'FIND' };
+    const keep = s.find;
+    const rc = runFind(s, f, true);
+    // The change string stays available for the next RCHANGE.
+    if (keep.to) s.find = { ...f, to: keep.to };
+    return rc;
+  },
+  RCHANGE: (s, _a, t) => {
+    writable(s);
+    if (t.length) return runFind(s, parseFind(s, t, 'CHANGE'));
+    if (!s.find?.to) throw new CommandError('Enter a CHANGE command', 'There is no previous change to repeat');
+    return runFind(s, { ...s.find, verb: 'CHANGE' }, true);
+  },
+  LOCATE: (s, _a, t) => {
+    const words = wordsIn(t);
+    const labels = labelsIn(t);
+    const kindName = words.find((w) => w in LOCATE_KINDS);
+    if (kindName) {
+      const test = LOCATE_KINDS[kindName]!;
+      const [a, b] = rangeOf(s, labels);
+      const backward = words.includes('PREV') || words.includes('LAST');
+      const start = words.includes('FIRST') ? a : words.includes('LAST') ? b : backward ? s.top - 1 : Math.max(a, s.top + (s.top >= 0 ? 1 : 0));
+      for (let i = start; i >= a && i <= b; i += backward ? -1 : 1) {
+        const l = s.store.at(i);
+        if (l && test(l)) { s.top = i; s.clampTop(); s.cursor = { zone: 'lc', id: s.store.at(s.top)?.id ?? 0, col: 0 }; return 0; }
+      }
+      s.setMessage('Not found', `No ${kindName} line was found`, 'warning');
+      return 4;
+    }
+    const ref = labels[0] ?? words[0];
+    if (!ref) throw new CommandError('Enter a line number', 'LOCATE needs a line number, a label or a kind of line');
+    if (!s.store.dataCount) return 8;
+    if (!labels.length && !/^\d+$/.test(ref)) throw new CommandError('Invalid operand', `${ref} is not a line number or label`);
+    const i = labels.length ? needLine(s, ref) : Number(ref) === 0 ? -1 : s.store.dataAt(Math.min(Number(ref), s.store.dataCount));
+    s.top = i;
+    s.clampTop();
+    s.cursor = { zone: 'lc', id: s.store.at(s.top)?.id ?? -1, col: 0 };
+    return 0;
+  },
+  RESET: (s, _a, t) => {
+    const words = wordsIn(t);
+    const known = ['CHANGE', 'CHG', 'COMMAND', 'COM', 'ERROR', 'ERR', 'EXCLUDED', 'EXCLUDE', 'EX', 'X', 'FIND', 'HIDE', 'LABEL', 'LAB', 'SOURCE', 'SPECIAL', 'SPE', 'ALL'];
+    const bad = words.find((w) => !known.includes(w));
+    if (bad) throw new CommandError('Invalid operand', `${bad} is not a RESET operand`);
+    const all = words.includes('ALL');
+    // Without operands, everything except labels is reset.
+    const want = (...names: string[]): boolean => all || !words.length || names.some((n) => words.includes(n));
+    const [a, b] = rangeOf(s, labelsIn(t));
+    const keepTop = s.store.at(s.top)?.id;
+    const out: EditLine[] = [];
+    s.store.lines.forEach((l, i) => {
+      if (i < a || i > b) { out.push(l); return; }
+      if (want('SPECIAL', 'SPE') && l.kind !== 'data' && l.kind !== 'insert') return;
+      let next = l;
+      if (want('CHANGE', 'CHG') && next.flag === 'CHG') next = { ...next, flag: undefined };
+      if (want('ERROR', 'ERR') && next.flag === 'ERR') next = { ...next, flag: undefined };
+      if (want('EXCLUDED', 'EXCLUDE', 'EX', 'X') && next.excluded) next = { ...next, excluded: false };
+      if ((all || words.includes('LABEL') || words.includes('LAB')) && next.labels) next = { ...next, labels: undefined };
+      out.push(next);
+    });
+    s.store.replaceAll(out);
+    if (want('COMMAND', 'COM')) { s.lineCommands.clear(); s.marks = {}; }
+    if (want('FIND')) s.highlightFind = false;
+    if (keepTop !== undefined) { const i = s.store.indexOf(keepTop); if (i >= 0) s.top = i; }
+    s.clampTop();
+    return 0;
+  },
+  SORT: (s, _a, t) => sort(s, t),
+  DELETE: (s, _a, t) => {
+    writable(s);
+    const words = wordsIn(t);
+    const labels = labelsIn(t);
+    if (words.some((w) => !['ALL', 'X', 'EX', 'NX'].includes(w) && !/^\d+$/.test(w))) throw new CommandError('Invalid operand', 'Use DELETE ALL X, DELETE ALL NX, or two labels');
+    const hasX = words.includes('X') || words.includes('EX');
+    const hasNx = words.includes('NX');
+    const numbers = words.filter((w) => /^\d+$/.test(w));
+    if (!labels.length && !numbers.length && (!words.includes('ALL') || (!hasX && !hasNx))) throw new CommandError('Enter X, NX or labels', 'DELETE ALL needs X or NX, so that a whole file is not deleted by mistake');
+    const [a, b] = numbers.length ? [needLine(s, numbers[0]!), needLine(s, numbers.at(-1)!)] : rangeOf(s, labels, true);
+    const gone = s.store.lines.slice(a, b + 1).filter((l) => l.kind === 'data' && (!hasX || l.excluded) && (!hasNx || !l.excluded));
+    removeLines(s, gone);
+    s.setMessage(`${gone.length} line(s) deleted`);
+    return gone.length ? 0 : 4;
+  },
+  FLIP: (s, _a, t) => {
+    const [a, b] = rangeOf(s, labelsIn(t), true);
+    for (let i = a; i <= b; i++) { const l = s.store.at(i); if (l?.kind === 'data') s.store.update(i, { excluded: !l.excluded }); }
+    return 0;
+  },
+  PROFILE: (s, _a, t) => {
+    const words = wordsIn(t);
+    if (words.includes('LOCK')) { s.profile.locked = true; s.host.saveProfile(s.profile); return 0; }
+    if (words.includes('UNLOCK')) { s.profile.locked = false; s.host.saveProfile(s.profile); return 0; }
+    const insert = /^INSERT (ON|OFF)$/.exec(words.join(' '))?.[1];
+    if (insert) {
+      s.profile.insert = insert === 'ON';
+      s.insertMode = s.profile.insert;
+      s.saveProfile();
+      s.setMessage(`Insert ${insert}`, insert === 'ON' ? 'Typing inserts text' : 'Typing replaces text. The Insert key changes this for the moment.');
+      return 0;
+    }
+    const count = Number(words.find((w) => /^\d$/.test(w)) ?? 5);
+    const name = words.find((w) => /^[A-Z]/.test(w) && w !== 'RESET');
+    if (name) {
+      const stored = s.host.loadProfile(name);
+      s.profile = { ...stored, name };
+      s.insertMode = s.insertSetting;
+      s.refreshLanguage();
+    }
+    // A repeated PROFILE replaces the lines that the last one put at the top.
+    if (s.store.at(0)?.kind === 'prof') {
+      let old = 0;
+      while (['prof', 'tabs', 'mask', 'bnds'].includes(s.store.at(old)?.kind ?? '')) old++;
+      s.store.splice(0, old, []);
+    }
+    const add: EditLine[] = profileLines(s.profile, s.insertSetting).slice(0, count).map((l) => s.store.make(l, 'prof'));
+    const { tabsLine, maskLine } = s.profile;
+    if (count === 9 || (count && tabsLine)) add.push(s.store.make(tabsLine, 'tabs'));
+    if (count === 9 || (count && maskLine)) add.push(s.store.make(maskLine, 'mask'));
+    if (count === 9 || (count && (s.profile.left !== 1 || s.profile.right))) add.push(s.store.make(s.boundsText(), 'bnds'));
+    s.store.splice(0, 0, add);
+    if (add.length) s.top = -1;
+    return 0;
+  },
+  BOUNDS: (s, _a, t) => {
+    const words = wordsIn(t);
+    if (!words.length) { s.profile.left = 1; s.profile.right = 0; s.saveProfile(); return 0; }
+    const left = words[0] === '*' ? s.profile.left : Number(words[0]);
+    const right = words[1] === '*' || words[1] === undefined ? s.profile.right : Number(words[1]);
+    if (!Number.isInteger(left) || !Number.isInteger(right) || left < 1 || (right !== 0 && right <= left)) throw new CommandError('Invalid bounds', 'The left bound must be a column to the left of the right bound');
+    s.profile.left = left;
+    s.profile.right = right;
+    s.saveProfile();
+    return 0;
+  },
+  CAPS: toggle('caps'), HEX: toggle('hex'), NULLS: toggle('nulls'), TABS: toggle('tabs'), RECOVERY: toggle('recovery'),
+  AUTOSAVE: (s, _a, t) => {
+    const words = wordsIn(t);
+    s.profile.autosave = onOff(words.filter((w) => w === 'ON' || w === 'OFF'), s.profile.autosave);
+    s.profile.autosavePrompt = !words.includes('NOPROMPT');
+    s.saveProfile();
+    return 0;
+  },
+  IMACRO: (s, _a, t) => { const n = wordsIn(t)[0] ?? ''; s.profile.imacro = n === 'NONE' ? '' : n; s.saveProfile(); return 0; },
+  COLS: (s, _a, t) => { const w = wordsIn(t); s.showCols = w.length ? onOff(w, s.showCols) : !s.showCols; return 0; },
+  HILITE: (s, _a, t) => {
+    const words = wordsIn(t);
+    const named = words.find((w) => hiliteLanguage(w));
+    const lang = named && hiliteLanguage(named);
+    const known = ['ON', 'RESET', 'FIND', 'CURSOR', 'LOGIC', 'IFLOGIC', 'DOLOGIC', 'NOLOGIC', 'PAREN', 'SEARCH', 'DISABLED'];
+    const bad = words.find((w) => w !== named && !known.includes(w));
+    if (bad) throw new CommandError('Invalid operand', `${bad} is not known. Languages: JCL REXX COBOL PLI C GO JS, or AUTO, DEFAULT, OFF`);
+    const later = words.find((w) => ['LOGIC', 'IFLOGIC', 'DOLOGIC', 'PAREN', 'SEARCH'].includes(w));
+    if (later) throw new CommandError('Not available yet', `HILITE ${later} is planned for a later release`);
+    s.profile.hilite = lang || 'AUTO';
+    s.refreshLanguage();
+    s.saveProfile();
+    return 0;
+  },
+  UNDO: (s) => {
+    if (!s.undo(true)) { s.setMessage('No more to undo', 'There are no earlier changes in this edit session', 'warning'); return 4; }
+    return 0;
+  },
+  REDO: (s) => (s.redo() ? 0 : 4),
+  CUT: async (s, _a, t) => {
+    const words = wordsIn(t);
+    if (words.includes('DISPLAY')) { s.setMessage('Clipboards', s.host.clipboardList().join(', ') || 'All clipboards are empty'); s.showLong = true; return 0; }
+    const name = words.find((w) => !['X', 'NX', 'APPEND', 'REPLACE'].includes(w)) ?? 'DEFAULT';
+    const { lines, move } = takeLines(s, t);
+    if (move) writable(s);
+    const texts = lines.map((l) => l.text);
+    const old = words.includes('APPEND') ? (await s.host.clipboardRead(name)) ?? [] : [];
+    await s.host.clipboardWrite(name, [...old, ...texts]);
+    if (move) removeLines(s, lines);
+    s.setMessage(`${texts.length} line(s) cut`, `${texts.length} lines were ${move ? 'moved' : 'copied'} to clipboard ${name}`);
+    return 0;
+  },
+  PASTE: async (s, _a, t) => {
+    writable(s);
+    const { index, rest } = takeDestination(s, t);
+    const words = wordsIn(rest);
+    const name = words.find((w) => !['KEEP', 'DELETE'].includes(w)) ?? 'DEFAULT';
+    const texts = await s.host.clipboardRead(name);
+    if (!texts?.length) throw new CommandError('Clipboard empty', `Clipboard ${name} has no lines`);
+    addTexts(s, index, texts);
+    if (words.includes('DELETE')) await s.host.clipboardWrite(name, []);
+    s.setMessage(`${texts.length} line(s) pasted`);
+    return 0;
+  },
+  COPY: async (s, _a, t) => {
+    writable(s);
+    const { index, rest } = takeDestination(s, t);
+    const name = rest[0]?.text;
+    if (!name) throw new CommandError('Enter a file name', 'COPY needs a member name or a file path');
+    const numbers = rest.slice(1).map((x) => Number(x.text));
+    if (numbers.some((n) => !Number.isInteger(n) || n < 1)) throw new CommandError('Invalid line numbers', 'Give the first and last line to copy');
+    let texts = await s.host.readText(name, s);
+    if (numbers.length) texts = texts.slice(numbers[0]! - 1, numbers[1]);
+    addTexts(s, index, texts);
+    s.setMessage(`${name} copied`, `${texts.length} lines were copied from ${name}`);
+    return 0;
+  },
+  CREATE: createOrReplace('create'),
+  REPLACE: createOrReplace('replace'),
+  SAVE: async (s, _a, t) => {
+    s.forceSave = wordsIn(t).includes('FORCE');
+    try {
+      await s.save();
+    } finally {
+      s.forceSave = false;
+    }
+    s.setMessage(`${s.name.slice(-20)} saved`, `${s.name} was saved`);
+    return 0;
+  },
+  END: async (s) => {
+    if (s.readOnly || !s.isDirty()) return closeSession(s, 'unchanged');
+    if (s.profile.autosave) { await s.save(); return closeSession(s, 'saved'); }
+    if (s.profile.autosavePrompt) throw new CommandError('Data changed-SAVE/CANCEL', 'AUTOSAVE is OFF. Enter SAVE to keep the changes or CANCEL to discard them.');
+    return closeSession(s, 'cancelled');
+  },
+  CANCEL: (s) => closeSession(s, 'cancelled'),
+  UP: scrollBy('UP'), DOWN: scrollBy('DOWN'), LEFT: scrollBy('LEFT'), RIGHT: scrollBy('RIGHT'),
+  TOP: (s) => { s.scroll('UP', 'MAX'); return 0; },
+  BOTTOM: (s) => { s.scroll('DOWN', 'MAX'); return 0; },
+  DEFINE: (s, args) => {
+    const [name = '', kind = '', a = '', b = ''] = args.toUpperCase().split(/\s+/);
+    const stack = s.definitions.get(name) ?? [];
+    switch (kind) {
+      case 'RESET': if (stack.at(-1)?.kind === 'DISABLED') throw new CommandError('Command disabled', 'A disabled command cannot be reset'); stack.pop(); break;
+      case 'NOP': case 'DISABLED': stack.push({ kind, target: '' }); break;
+      case 'MACRO': stack.push({ kind, target: name }); break;
+      case 'ALIAS': if (!a) throw new CommandError('Enter a command', 'ALIAS needs the command it stands for'); stack.push({ kind, target: ALIASES[a] ?? a }); break;
+      default: throw new CommandError('Invalid DEFINE', 'Use DEFINE name MACRO, ALIAS command, NOP, RESET or DISABLED');
+    }
+    if (b && kind === 'ALIAS') throw new CommandError('Too many operands', 'An alias is a command name without operands');
+    s.definitions.set(name, stack);
+    return 0;
+  },
+};
+
+interface SortField { readonly start: number; readonly end: number; readonly order: 1 | -1 }
+
+function sort(s: EditSession, tokens: readonly Token[]): number {
+  writable(s);
+  const words = wordsIn(tokens);
+  const [a, b] = rangeOf(s, labelsIn(tokens));
+  const xOnly = words.includes('X') || words.includes('EX');
+  const nxOnly = words.includes('NX');
+  const fields: SortField[] = [];
+  let numbers: number[] = [];
+  let anyOrder = 1 as 1 | -1;
+  const close = (order: 1 | -1): void => {
+    if (numbers.length) fields.push({ start: numbers[0]! - 1, end: numbers[1] ?? s.bounds.right, order });
+    else anyOrder = order;
+    numbers = [];
+  };
+  for (const w of words) {
+    if (/^\d+$/.test(w)) {
+      if (numbers.length === 2) close(1);
+      numbers.push(Number(w));
+    } else if (w === 'A' || w === 'D') close(w === 'A' ? 1 : -1);
+    else if (!['X', 'EX', 'NX'].includes(w)) throw new CommandError('Invalid operand', `${w} is not a SORT operand`);
+  }
+  if (numbers.length) close(1);
+  if (fields.length > 5) throw new CommandError('Too many sort fields', 'SORT accepts up to 5 fields');
+  if (fields.some((f) => f.start < 0 || f.end <= f.start)) throw new CommandError('Invalid columns', 'Each sort field needs a first and last column');
+  if (!fields.length) fields.push({ start: s.bounds.left, end: s.bounds.right, order: anyOrder });
+
+  const slots: number[] = [];
+  for (let i = a; i <= b; i++) {
+    const l = s.store.at(i);
+    if (l?.kind === 'data' && (!xOnly || l.excluded) && (!nxOnly || !l.excluded)) slots.push(i);
+  }
+  if (!slots.length) return 8;
+  const cut = (text: string, f: SortField): string => text.slice(f.start, f.end === Infinity ? undefined : f.end).trimEnd();
+  const collator = new Intl.Collator();
+  const compare = s.profile.hex ? (x: string, y: string): number => (x < y ? -1 : x > y ? 1 : 0) : collator.compare;
+  const keyed = slots.map((i) => { const line = s.store.at(i)!; return { line, keys: fields.map((f) => cut(line.text, f)) }; });
+  const sorted = [...keyed].sort((x, y) => {
+    for (const [k, f] of fields.entries()) {
+      const c = compare(x.keys[k]!, y.keys[k]!);
+      if (c) return c * f.order;
+    }
+    return 0;
+  });
+  if (sorted.every((x, i) => x === keyed[i])) { s.setMessage('Already sorted'); return 4; }
+  const { left, right } = s.bounds;
+  const whole = left === 0 && right === Infinity;
+  const all = [...s.store.lines];
+  slots.forEach((slot, i) => {
+    const from = sorted[i]!.line;
+    if (whole) { all[slot] = from; return; }
+    // Only the text within the bounds moves; the rest of each line stays.
+    const here = keyed[i]!.line;
+    const part = from.text.slice(left, right === Infinity ? undefined : right);
+    const after = right === Infinity ? '' : here.text.slice(right);
+    all[slot] = { ...here, text: here.text.slice(0, left).padEnd(left) + (after ? part.padEnd(right - left) + after : part) };
+  });
+  s.store.replaceAll(all);
+  s.setMessage(`${slots.length} lines sorted`);
+  return 0;
+}
+
+export const PRIMARY_COMMANDS: readonly string[] = Object.keys(HANDLERS);

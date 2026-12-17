@@ -1,0 +1,39 @@
+{
+  "name": "ispf-editor",
+  "version": "0.2.0",
+  "private": true,
+  "description": "ISPF-style editor for local files on macOS, Linux and Windows",
+  "license": "UNLICENSED",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.12"
+  },
+  "bin": {
+    "ispf": "dist/ispf.mjs"
+  },
+  "scripts": {
+    "build": "node scripts/bundle.mjs",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "test": "vitest run",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "start": "npm run build && node dist/ispf.mjs",
+    "desktop": "npm run build && node scripts/bundle-desktop.mjs && electron apps/desktop"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "@xterm/headless": "^6.0.0",
+    "electron": "^45.8.1",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2",
+    "eslint": "^9.39.5",
+    "fast-check": "^4.11.1",
+    "typescript": "~5.9",
+    "typescript-eslint": "^8.76.0",
+    "vitest": "^3.2.7"
+  }
+}

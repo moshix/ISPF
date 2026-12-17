@@ -1,0 +1,10 @@
+{
+  "name": "@ispf/desktop",
+  "productName": "ISPF Editor",
+  "version": "0.2.0",
+  "private": true,
+  "description": "ISPF-style editor for local files",
+  "type": "module",
+  "main": "dist/main.mjs",
+  "desktopName": "ispf-editor.desktop"
+}

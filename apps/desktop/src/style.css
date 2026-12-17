@@ -1,0 +1,27 @@
+html, body { margin: 0; height: 100%; overflow: hidden; background: #000; }
+body, #input {
+  font-family: ui-monospace, "SF Mono", Menlo, "Cascadia Mono", Consolas, "DejaVu Sans Mono", monospace;
+  font-variant-ligatures: none;
+  font-kerning: none;
+}
+body { cursor: text; user-select: none; -webkit-user-select: none; }
+/* The cursor blends with this background, so it must belong to the same stacking context. */
+#view { position: absolute; inset: 0; overflow: hidden; isolation: isolate; background: #000; }
+#view.scrolls { overflow: auto; }
+/* A visible bar on every system, so that a screen larger than the window is not mistaken for a cut one. */
+#view::-webkit-scrollbar { width: 10px; height: 10px; background: transparent; }
+#view::-webkit-scrollbar-corner { background: transparent; }
+#view::-webkit-scrollbar-thumb { background: #808080; border-radius: 5px; }
+#screen { position: absolute; }
+.row { position: absolute; left: 0; right: 0; white-space: pre; overflow: hidden; contain: strict; }
+.row span { position: absolute; top: 0; bottom: 0; overflow: hidden; }
+
+/* Blending with white keeps the cursor and the character under it visible in every theme. */
+#cursor { position: absolute; background: #fff; mix-blend-mode: difference; pointer-events: none; animation: blink 1.1s steps(1) infinite; }
+#cursor.inactive { background: none; box-shadow: inset 0 0 0 1px #fff; animation: none; }
+@keyframes blink { 50% { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { #cursor { animation: none; } }
+
+#input { position: absolute; margin: 0; padding: 0; border: 0; outline: 0; resize: none; overflow: hidden; white-space: pre; opacity: 0; pointer-events: none; }
+#input.composing { opacity: 1; text-decoration: underline; }
+#messages, #probe { position: absolute; top: 0; left: 0; visibility: visible; clip-path: inset(50%); white-space: pre; pointer-events: none; }

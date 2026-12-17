@@ -1,0 +1,122 @@
+#!/bin/bash
+# Builds the desktop packages for macOS, Linux and Windows into bin/.
+set -euo pipefail
+cd "$(dirname "$0")"
+
+usage() {
+  cat <<'TEXT'
+Usage: ./build.sh [mac|linux|windows|all]
+
+  mac      dmg and zip for Apple silicon and Intel (needs macOS)
+  linux    AppImage, deb and tar.gz for amd64
+  windows  installer, portable exe and zip for amd64
+  all      everything above (default)
+
+The results are in bin/. The macOS and Windows packages are not signed with
+a certificate, so both systems show a warning when they are first opened.
+
+Needs Node.js 22.12 or later, npm, zig and, the first time, an internet connection.
+Regina REXX is not included; the editor uses an installed copy.
+TEXT
+}
+
+fail() { echo "build.sh: $*" >&2; exit 1; }
+step() { printf '\n==> %s\n' "$*"; }
+
+[ $# -le 1 ] || { usage >&2; exit 2; }
+case "${1:-all}" in
+  -h|--help) usage; exit 0 ;;
+  mac|linux|windows) targets=$1 ;;
+  all)
+    targets="mac linux windows"
+    if [ "$(uname)" != Darwin ]; then
+      echo "NOTE: macOS packages can only be built on a Mac; they are skipped." >&2
+      targets="linux windows"
+    fi ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+step "Checking prerequisites"
+command -v node >/dev/null || fail "Node.js is missing (https://nodejs.org)"
+command -v npm >/dev/null || fail "npm is missing"
+command -v zig >/dev/null || fail "zig is missing; it compiles the REXX helper for each system (macOS: brew install zig)"
+node -e 'const [a, b] = process.versions.node.split(".").map(Number); process.exit(a > 22 || (a === 22 && b >= 12) ? 0 : 1)' \
+  || fail "Node.js 22.12 or later is needed, found $(node --version)"
+case " $targets " in
+  *" mac "*)
+    [ "$(uname)" = Darwin ] || fail "macOS packages can only be built on a Mac"
+    for tool in codesign hdiutil; do command -v "$tool" >/dev/null || fail "$tool is missing"; done ;;
+esac
+echo "node $(node --version), zig $(zig version), targets: $targets"
+
+if [ ! -x node_modules/.bin/electron-builder ] || [ ! -x node_modules/.bin/esbuild ] || [ ! -d node_modules/electron ]; then
+  step "Installing dependencies"
+  npm ci
+fi
+
+step "Checking types"
+npm run --silent typecheck
+
+step "Bundling"
+npm run --silent build
+node scripts/bundle-desktop.mjs
+
+# helper <folder name used by electron-builder> <zig target> [suffix]
+helper() {
+  step "Compiling the REXX helper for $1"
+  sh native/regina-helper/build.sh "apps/desktop/dist/native/$1/ispf-rexx${3:-}" "$2"
+}
+
+# Without this, electron-builder would look for certificates in the keychain.
+export CSC_IDENTITY_AUTO_DISCOVERY=false
+package() {
+  step "Packaging: $*"
+  npx --no-install electron-builder --projectDir apps/desktop --config electron-builder.mjs --publish never "$@"
+}
+
+# Packages are built here and moved when they are complete, so a failed build keeps the earlier ones.
+work=bin/.build
+trap 'rm -rf "$work"' EXIT
+rm -rf "$work"
+mkdir -p "$work"
+
+# finish <mac|linux|win>: replaces the earlier packages of one system with the new ones
+finish() {
+  ls "$work"/ispf-editor-*-"$1"-* >/dev/null 2>&1 || fail "no $1 packages were built"
+  rm -f bin/ispf-editor-*-"$1"-*
+  find "$work" -maxdepth 1 -type f -name "ispf-editor-*-$1-*" ! -name '*.blockmap' ! -name '*__uninstaller*' -exec mv {} bin/ \;
+  rm -rf "$work"
+  mkdir -p "$work"
+}
+
+for target in $targets; do
+  case "$target" in
+    mac)
+      helper mac-arm64 aarch64-macos
+      helper mac-x64 x86_64-macos
+      package --mac --arm64 --x64
+      for app in "$work"/mac-arm64/*.app "$work"/mac/*.app; do
+        codesign --verify --deep --strict "$app" || fail "$app has no valid ad-hoc signature and would not start"
+      done
+      finish mac ;;
+    linux)
+      helper linux-x64 x86_64-linux-gnu.2.17
+      package --linux --x64
+      finish linux ;;
+    windows)
+      helper win-x64 x86_64-windows-gnu .exe
+      # The installers need extra tools; a zip does not, so it is the fallback.
+      if ! package --win nsis portable zip --x64; then
+        echo "WARNING: the Windows installers could not be built here. Building only a zip." >&2
+        rm -rf "$work"
+        package --win zip --x64
+      fi
+      finish win ;;
+  esac
+done
+
+# Left over from older versions of this script.
+rm -rf bin/mac bin/mac-arm64 bin/linux-unpacked bin/win-unpacked
+rm -f bin/*.nsis.7z bin/*.blockmap bin/builder-debug.yml bin/builder-effective-config.yaml
+step "Results"
+find bin -maxdepth 1 -type f -name 'ispf-editor-*' -exec ls -lh {} + | awk '{ size = $5; sub(/^.*bin\//, "bin/"); printf "%8s  %s\n", size, $0 }'

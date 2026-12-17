@@ -1,0 +1,69 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+bin/
+release/
+out/
+*.tsbuildinfo
+.eslintcache
+coverage/
+
+# Compiled helper and packaging leftovers
+*.o
+*.obj
+*.exe
+*.dll
+*.dylib
+*.so
+*.dmg
+*.AppImage
+*.deb
+*.rpm
+*.blockmap
+builder-debug.yml
+builder-effective-config.yaml
+
+# Logs, caches and temporary files
+*.log
+npm-debug.log*
+.npm/
+.cache/
+tmp/
+*.tmp
+*.swp
+*~
+
+# Test reports
+test-results/
+playwright-report/
+
+# Secrets and signing keys
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.p8
+*.cer
+*.mobileprovision
+
+# Claude and other local AI tool files
+.claude/
+.claude.json
+.claudeignore
+CLAUDE.md
+CLAUDE.local.md
+.mcp.json
+.codegraph/
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+._*
+Thumbs.db
+Desktop.ini
