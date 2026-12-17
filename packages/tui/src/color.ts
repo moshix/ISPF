@@ -101,6 +101,12 @@ const ansiCode = (index: number, base: number): number => (index < 8 ? base + in
 
 /** The complete SGR sequence for a style, independent of what was set before. */
 export function sgr(theme: Theme, style: Style, level: ColorLevel): string {
+  const plain = colorSgr(theme, style, level);
+  // Underscore is an attribute of its own, added to whatever the colors are.
+  return style.underline ? `${plain.slice(0, -1)};4m` : plain;
+}
+
+function colorSgr(theme: Theme, style: Style, level: ColorLevel): string {
   if (level === 'none') return style.reverse ? '\x1b[0;7m' : '\x1b[0m';
   if (level === '16') {
     const text = ansiColor(theme, style.fg);

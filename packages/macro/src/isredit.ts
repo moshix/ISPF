@@ -1,8 +1,11 @@
 import {
-  CommandError, clusterEnd, clusterStart, commandText, destinationIndex, executePrimary, overlay, resolveLine, ruler,
+  CommandError, clusterEnd, clusterStart, commandText, destinationIndex, executePrimary, numberFormat, overlay, resolveLine, ruler,
   type EditLine, type EditSession, type LineKind,
 } from '@ispf/core';
 import type { HostCommand, HostResult } from './engine.ts';
+import { readFile } from 'node:fs/promises';
+import { findDialogFile, findMessage, showMessage, variableNames } from './messages.ts';
+import { DialogVariables, PanelError, PanelRun, parsePanel } from './panel.ts';
 
 /** Variables shared between macros (VPUT) and kept between sessions (VPUT ... PROFILE). */
 export interface VariablePools {
@@ -10,6 +13,25 @@ export interface VariablePools {
   readonly profile: Map<string, string>;
   saveProfile(): void;
 }
+
+/** Where ADDPOP puts the pop-up windows of the following displays: offsets from the default place. */
+export interface PopupPlace {
+  readonly row: number;
+  readonly col: number;
+}
+export interface DialogResult {
+  /** 0 after Enter, 8 after END, 20 after an error in the panel. */
+  readonly rc: number;
+  readonly error?: string;
+}
+/** What the application gives macros for ISPEXEC DISPLAY. */
+export interface DialogHost {
+  /** Folders with panel definitions; each one's msgs folder has the message definitions. */
+  panelFolders(): readonly string[];
+  /** Shows a panel until the user is done with it. */
+  display(run: PanelRun, popup: PopupPlace | undefined): Promise<DialogResult>;
+}
+const PANEL_EXTENSIONS = ['', '.pnl', '.panel', '.txt'];
 
 /** Stops a macro after a severe error, as ISPF does unless CONTROL ERRORS RETURN is set. */
 export class MacroAbort extends Error {}
@@ -19,11 +41,16 @@ const pad = (n: number, width = 6): string => String(n).padStart(width, '0');
 const onOff = (b: boolean): string => (b ? 'ON' : 'OFF');
 const KINDS: Readonly<Record<string, LineKind>> = { DATALINE: 'data', NOTELINE: 'note', MSGLINE: 'msg', INFOLINE: 'info' };
 /** Settings that a macro may assign with the syntax KEY = value, by running the command KEY value. */
-const COMMAND_KEYS = new Set(['CAPS', 'HEX', 'NULLS', 'TABS', 'RECOVERY', 'AUTOSAVE', 'BOUNDS', 'HILITE', 'SHOWBLOCKS', 'PROFILE', 'IMACRO']);
+const COMMAND_KEYS = new Set(['CAPS', 'HEX', 'NULLS', 'TABS', 'RECOVERY', 'AUTOSAVE', 'BOUNDS', 'HILITE', 'SHOWBLOCKS', 'PROFILE', 'IMACRO', 'NUMBER', 'AUTONUM']);
 const FIXED: Readonly<Record<string, Values>> = {
-  NUMBER: ['OFF', 'NONUMBER'], STATS: ['OFF'], PACK: ['OFF'], AUTONUM: ['OFF'], AUTOLIST: ['OFF', 'NOPRINT'], NOTES: ['ON'],
+  STATS: ['OFF'], PACK: ['OFF'], AUTOLIST: ['OFF', 'NOPRINT'], NOTES: ['ON'],
   RMACRO: ['NONE'], SETUNDO: ['STORAGE'], VERSION: ['01'], LEVEL: ['00'], SCAN: ['ON'], SAVE_LENGTH: ['0'], BLKSIZE: ['00000'],
 };
+
+/** KEY(value) operands of a service, with their keys in upper case. */
+function keywordsOf(text: string): Map<string, string> {
+  return new Map([...text.matchAll(/(\w+)\s*\(\s*([^)]*?)\s*\)/g)].map((m) => [m[1]!.toUpperCase(), m[2] ?? '']));
+}
 
 /** One running macro: interprets its ISREDIT and ISPEXEC commands against the session. */
 export class MacroContext {
@@ -32,6 +59,12 @@ export class MacroContext {
   private returnErrors = false;
   private rangeCommand = '';
   private flowCount = 0;
+  /** The panel of the last DISPLAY, which DISPLAY without PANEL shows again. */
+  private lastPanel = '';
+  /** Pop-up windows of ADDPOP; the last one is used. */
+  private readonly popups: PopupPlace[] = [];
+  /** CONTROL NONDISPL: the next display is not shown, and ENTER or END is taken as the answer. */
+  private nondisplay: 'ENTER' | 'END' | undefined;
   /** Set by SETMSG and shown when the macro ends. */
   message: { short: string; long: string; alarm: boolean } | undefined;
 
@@ -41,6 +74,7 @@ export class MacroContext {
     private readonly args: string,
     private readonly typedCommand: string,
     private readonly pools: VariablePools,
+    private readonly dialog?: DialogHost,
   ) {}
 
   async execute(c: HostCommand): Promise<HostResult> {
@@ -268,6 +302,12 @@ export class MacroContext {
       case 'IMACRO': return ok(p.imacro || 'NONE');
       case 'HILITE': return ok(onOff(p.hilite !== 'OFF'), s.language);
       case 'SHOWBLOCKS': return ok(onOff(p.showBlocks));
+      // The second value tells the fields also while number mode is off, so that a macro can restore it.
+      case 'NUMBER': {
+        const format = p.numberFormat ?? numberFormat(s);
+        return ok(onOff(p.number), `${format.includes('STD') ? 'STD' : 'NOSTD'} ${format.includes('COBOL') ? 'COBOL' : 'NOCOBOL'} ${p.numberDisplay ? 'DISPLAY' : 'NODISPL'}`);
+      }
+      case 'AUTONUM': return ok(onOff(p.autonum));
       case 'PROFILE': return ok(p.name, p.locked ? 'LOCK' : 'UNLOCK');
       case 'MASKLINE': return ok(p.maskLine);
       case 'TABSLINE': return ok(p.tabsLine);
@@ -434,6 +474,8 @@ export class MacroContext {
       case 'CONTROL': {
         const words = rest.toUpperCase().split(/\s+/);
         if (words[0] === 'ERRORS') this.returnErrors = words[1] === 'RETURN';
+        if (words[0] === 'NONDISPL') this.nondisplay = words[1] === 'END' ? 'END' : 'ENTER';
+        // DISPLAY LOCK, REFRESH, SAVE and RESTORE have nothing to do: every display is drawn in full.
         return 0;
       }
       case 'VGET': case 'VPUT': {
@@ -460,15 +502,83 @@ export class MacroContext {
       }
       case 'SETMSG': {
         const id = /MSG\(\s*(\w+)\s*\)/i.exec(rest)?.[1]?.toUpperCase() ?? '';
+        if (!/^ISRZ00[0-2]$/.test(id)) {
+          // A message of the msgs folders, with the variables of the macro in it.
+          const found = await findMessage(this.dialog?.panelFolders() ?? [], id);
+          if (!found) throw new CommandError('Message not found', `Message ${id} is not in the msgs folder of a panel folder`, 12);
+          const names = [...new Set([...variableNames(found.short), ...variableNames(found.long)])];
+          const values = new Map(names.map((n, i) => [n, i] as const));
+          const got = await c.getVariables(names);
+          const shown = showMessage(found, (n) => { const i = values.get(n); return (i === undefined ? undefined : got[i]) ?? this.system(n) ?? this.pools.shared.get(n) ?? this.pools.profile.get(n); });
+          this.message = { short: shown.short, long: shown.long, alarm: shown.alarm };
+          return 0;
+        }
         const names = id === 'ISRZ002' ? ['ZERRSM', 'ZERRLM', 'ZERRALRM'] : ['ZEDSMSG', 'ZEDLMSG', 'ZEDALRM'];
         const [short = '', long = '', alarm = ''] = await c.getVariables(names);
-        this.message = /^ISRZ00[0-2]$/.test(id)
-          ? { short, long: long || short, alarm: id === 'ISRZ001' || alarm.toUpperCase() === 'YES' }
-          : { short: id, long: `Message ${id} is not in a message library`, alarm: false };
+        this.message = { short, long: long || short, alarm: id === 'ISRZ001' || alarm.toUpperCase() === 'YES' };
+        return 0;
+      }
+      case 'DISPLAY': return this.display(rest, c, set);
+      case 'ADDPOP': {
+        const k = keywordsOf(rest);
+        this.popups.push({ row: Number(k.get('ROW') ?? 0) || 0, col: Number(k.get('COLUMN') ?? 0) || 0 });
+        return 0;
+      }
+      case 'REMPOP': {
+        if (!this.popups.length) return 16;
+        if (/^ALL$/i.test(rest)) this.popups.length = 0;
+        else this.popups.pop();
         return 0;
       }
       default: throw new CommandError('Service not available', `ISPEXEC ${verb} is not available in this release`, 20);
     }
+  }
+
+  /**
+   * DISPLAY PANEL(name) MSG(id) CURSOR(field) CSRPOS(n): the panel works with the variables of
+   * the macro, which are read before and set after it. 0 after Enter, 8 after END or RETURN.
+   */
+  private async display(rest: string, c: HostCommand, set: Map<string, string>): Promise<number> {
+    const { dialog } = this;
+    if (!dialog) throw new CommandError('Service not available', 'Panels can be displayed only in the editor', 20);
+    const k = keywordsOf(rest);
+    for (const key of k.keys()) if (!['PANEL', 'MSG', 'CURSOR', 'CSRPOS', 'MSGLOC'].includes(key)) throw new CommandError('Invalid service', `DISPLAY ${key}() is not supported`, 20);
+    const name = (k.get('PANEL') ?? this.lastPanel).toUpperCase();
+    if (!name) throw new CommandError('No panel to display', 'DISPLAY without PANEL shows the panel of an earlier DISPLAY of this macro again', 20);
+    const folders = dialog.panelFolders();
+    const path = await findDialogFile(folders, name, PANEL_EXTENSIONS);
+    if (!path) throw new CommandError('Panel not found', `Panel ${name} is not in the panel folders: ${folders.join(', ')}`, 12);
+    const vars = new DialogVariables((n) => this.system(n) ?? this.pools.shared.get(n) ?? this.pools.profile.get(n));
+    const load = async (names: readonly string[]): Promise<void> => { if (names.length) vars.load(names, await c.getVariables(names)); };
+    const severe = (e: unknown): never => {
+      if (e instanceof PanelError) throw new CommandError(`Panel ${name} error`, e.message, 20);
+      throw e;
+    };
+    let run: PanelRun;
+    try {
+      const def = parsePanel(name, await readFile(path, 'utf8'));
+      await load([...def.names]);
+      run = new PanelRun(def, vars, { message: (id) => findMessage(folders, id), load, pools: this.pools });
+      await run.start(k.get('MSG'), k.get('CURSOR'), !k.get('PANEL') && name === this.lastPanel);
+    } catch (e) {
+      return severe(e);
+    }
+    const cursor = k.get('CURSOR');
+    if (cursor && !run.hasField(cursor)) throw new CommandError('Cursor field not found', `Panel ${name} has no field ${cursor.toUpperCase()}`, 12);
+    this.lastPanel = name;
+    let result: { rc: number; error?: string } | undefined;
+    const how = this.nondisplay;
+    this.nondisplay = undefined;
+    if (how) {
+      // CONTROL NONDISPL: Enter or END as if the user had pressed it; a message shows the panel after all.
+      const layout = run.layout(80);
+      const rc = await run.submit(layout, new Map(layout.fields.map((f) => [f.index, run.initialValue(f)])), new Set(), how === 'END').catch(severe);
+      if (rc !== undefined) result = { rc };
+    }
+    result ??= await dialog.display(run, this.popups.at(-1));
+    if (result.error) throw new CommandError(`Panel ${name} error`, result.error, 20);
+    for (const n of vars.changed) set.set(n, vars.get(n) ?? '');
+    return result.rc;
   }
 
   private system(name: string): string | undefined {

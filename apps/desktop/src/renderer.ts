@@ -160,6 +160,7 @@ function drawRow(row: HTMLElement, runs: readonly Run[], message: FrameMessage):
         }
         part.style.color = fg;
         if (bg !== message.theme.background) part.style.backgroundColor = bg;
+        if (run.underline) part.style.textDecoration = 'underline';
         parts.push(part);
       }
       col += cols;

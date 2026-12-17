@@ -128,7 +128,7 @@ export const TOPICS: readonly TutorialTopic[] = [
         ],
       },
       { heading: 'More topics about the editor' },
-      { terms: [['LINECMDS', 'Line commands'], ['COMMANDS', 'Primary commands'], ['FIND', 'FIND and CHANGE'], ['MACROS', 'REXX macros']] },
+      { terms: [['LINECMDS', 'Line commands'], ['COMMANDS', 'Primary commands'], ['FIND', 'FIND and CHANGE'], ['COMPARE', 'Compare, move, number'], ['MACROS', 'REXX macros']] },
     ],
   },
   {
@@ -145,6 +145,7 @@ export const TOPICS: readonly TutorialTopic[] = [
           ['M  Mn  MM', 'Move to [[A]], [[B]] or [[O]]'],
           ['A  B', 'After, before'],
           ['O  On  OO', 'Overlay blanks only'],
+          ['AK  BK  OK  OOK', 'More destinations; a final [[A]], [[B]] or [[O]] comes after them'],
         ],
       },
       { heading: 'Hiding' },
@@ -158,6 +159,8 @@ export const TOPICS: readonly TutorialTopic[] = [
           ['LC  LCC', 'Lower case'],
           ['TF  TFn', 'Reflow a paragraph'],
           ['TS  TSn', 'Split the line at the cursor'],
+          ['TE  TEn', 'Text entry: type freely, Enter flows the text into lines'],
+          ['HX  HXn  HXX', 'Show lines in hexadecimal; type over the digits to change them'],
         ],
       },
       { heading: 'Labels and special lines' },
@@ -333,6 +336,25 @@ export const TOPICS: readonly TutorialTopic[] = [
     ],
   },
   {
+    id: 'COMPARE', name: 'COMPARE', title: 'Compare, move, number',
+    parts: [
+      {
+        terms: [
+          ['EDIT name', 'Edits another file or member; F3 comes back. [[VIEW]] and [[BROWSE]] only show it. Without a name: the entry panel.'],
+          ['MOVE name', 'Like [[COPY]]; the file is deleted when the data is saved with all of its lines'],
+          ['COMPARE name', 'Compares with another file or member. Lines only here get labels .OAAAA; lines only there are information lines ==CHG> and ==MDL>, never saved.'],
+          ['COMPARE *', 'Compares with the version last saved. [[COMPARE SESSION]] is the same.'],
+          ['COMPARE name X 3', 'Also hides all lines except the differences and 3 lines around them.'],
+          ['HIDE X', 'Removes the rows "n LINE(S) NOT DISPLAYED". [[RESET HIDE]] brings them back.'],
+          ['NUMBER ON STD', 'Sequence numbers in the last 8 columns (fixed records) or the first 8 (others). COBOL: columns 1-6. Text there is never overwritten.'],
+          ['RENUM', 'Numbers all lines again from 100 by 100'],
+          ['UNNUMBER', 'Blanks the number fields and turns number mode off'],
+          ['AUTONUM ON', 'In number mode, renumbers the lines when the data is saved'],
+        ],
+      },
+    ],
+  },
+  {
     id: 'MACROS', name: 'MACROS', title: 'REXX macros',
     parts: [
       { text: 'A macro is a REXX program in a macro folder (option 0.7). Type its name to run it.' },
@@ -348,6 +370,9 @@ export const TOPICS: readonly TutorialTopic[] = [
       },
       { heading: 'Take care' },
       { warning: 'Macros can do all that you can do: run only ones you trust.' },
+      { heading: 'Panels' },
+      { text: 'A macro shows a panel with [[ISPEXEC DISPLAY PANEL(name)]]. Panel files are in the panel folders of option 0.7, messages in their msgs folder. The fields are REXX variables; F3 gives return code 8.' },
+      { text: 'A panel wider or longer than the window scrolls with [[F7]] [[F8]] [[F10]] [[F11]]. [[Escape]] stops the macro.' },
     ],
   },
   {

@@ -1,4 +1,4 @@
-import { mkdir, stat } from 'node:fs/promises';
+import { mkdir, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { CommandError, EditSession, PICK, closeSession, keepEnd, type EditHost, type EditLine, type InputEvent, type LineChange, type Message, type ScreenFrame } from '@ispf/core';
 import { encode, loadFile, sameFile, saveFile, showTime, type Fingerprint, type FoundRecovery, type LoadedFile, type StateStore, type Target } from '@ispf/files';
@@ -18,7 +18,7 @@ export interface EditServices {
   /** Text that PASTE with DELETE has used up, although the system clipboard still holds it. */
   consumed: string | undefined;
   /** Fails when another panel edits this file. */
-  inUse(path: string, except?: EditScreen): Promise<void>;
+  inUse(path: string, except?: EditScreen, readOnlyToo?: boolean): Promise<void>;
   clipboardRead(): Promise<string | undefined>;
   clipboardWrite(text: string): Promise<void>;
   runMacro(s: EditSession, name: string, args: string): Promise<number | undefined>;
@@ -27,6 +27,8 @@ export interface EditServices {
   confirmLeave(screen: EditScreen, jump: string | undefined): void;
   /** Opens the AI panel of the file and sends the question, if there is one. With `check` the user must press Enter there first. */
   openAi(screen: EditScreen, question: string, check: boolean): Promise<void>;
+  /** EDIT, VIEW or BROWSE in an edit session. In a macro it resolves when the user has left the files it opened. */
+  nested(screen: EditScreen, verb: 'EDIT' | 'VIEW' | 'BROWSE', operand: string): Promise<number>;
   /** When the user made an input, on the clock of performance.now(). */
   arrival(event: InputEvent): number;
   /** True when the window showed this screen at the same place as now when the user made an input. */
@@ -186,6 +188,18 @@ export class EditScreen implements Screen {
         await mkdir(dirname(t.path), { recursive: true });
         await saveFile(t.path, encode(lines.map((text) => ({ text })), old.print ? { ...old.format, finalEol: true } : { ...this.file.format, finalEol: true }), old.print);
       },
+      deleteText: async (name, lines) => {
+        const t = await services.locate(name, target);
+        if (target.path && (await sameFile(t.path, target.path))) throw new CommandError('File is being edited', 'MOVE does not delete the file that you are editing');
+        // A file that is only shown in VIEW or BROWSE must not disappear under it either.
+        await services.inUse(t.path, this, true);
+        const now = await loadFile(t.path);
+        if (!now.print) throw new CommandError('File not found', `${t.path} is gone already`);
+        // Only exactly the text that was moved may go: another program may have changed the file since.
+        const same = now.lines.length === lines.length && now.lines.every((l, i) => l.text === lines[i]);
+        if (!same) throw new CommandError('File changed', `${t.path} was changed after MOVE, so it was not deleted`);
+        await rm(t.path).catch((e: unknown) => { throw new CommandError('Not deleted', `${t.path} cannot be deleted (${e instanceof Error ? e.message : String(e)})`); });
+      },
       clipboardWrite: async (name, lines) => {
         if (name === 'DEFAULT') services.consumed = lines.length ? undefined : ((await services.clipboardRead())?.replace(/\r\n?/g, '\n') ?? undefined);
         clipboards.set(name, lines);
@@ -324,6 +338,8 @@ export class EditScreen implements Screen {
       return rc;
     }
     if (['THEME', 'KEYS', 'SPLIT', 'SWAP', 'START'].includes(verb)) { await this.services.nav.command(`${verb} ${args}`.trim()); return 0; }
+    // Recursive editing: the editor of this file waits until the other one is left.
+    if (verb === 'EDIT' || verb === 'VIEW' || verb === 'BROWSE') return this.services.nested(this, verb, args);
     if (verb === 'AI') {
       // Only the user decides to send a file to another computer.
       if (this.session.macroLevel) throw new CommandError('AI not allowed in a macro', 'The AI command sends the file to OpenAI, so only you can enter it', 12);
@@ -491,7 +507,8 @@ export class EditScreen implements Screen {
 
   private scheduleRecovery(): void {
     const s = this.session;
-    if (s.readOnly || !s.profile.recovery || s.store.version === this.journaled || this.timer) return;
+    // Text typed for TE changes no line yet, so the version of the session counts it too.
+    if (s.readOnly || !s.profile.recovery || s.textVersion === this.journaled || this.timer) return;
     // A running timer is not started again: steady typing would put the copy off for ever.
     this.timer = setTimeout(() => this.flushRecovery(), RECOVERY_DELAY_MS);
     this.timer.unref();
@@ -503,11 +520,11 @@ export class EditScreen implements Screen {
     this.timer = undefined;
     const s = this.session;
     if (s.closed || s.readOnly || !s.profile.recovery) return false;
-    if (s.store.version === this.journaled) return true;
+    if (s.textVersion === this.journaled) return true;
     try {
-      if (s.isDirty()) this.services.state.writeRecovery(this.target.path, s.dataLines().map((l) => l.text));
+      if (s.isDirty()) this.services.state.writeRecovery(this.target.path, s.recoveryTexts());
       else this.services.state.clearRecovery(this.target.path);
-      this.journaled = s.store.version;
+      this.journaled = s.textVersion;
       return true;
     } catch {
       s.setMessage('Recovery data not written', 'The recovery file could not be written. Use SAVE to keep your changes.', 'warning');

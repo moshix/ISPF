@@ -7,6 +7,8 @@ import { columnShift, overlay } from './text.ts';
 export interface Marks {
   /** Message to show while a command waits for its other half. */
   pending?: string;
+  /** The long form of that message, when it says more than the usual one. */
+  pendingLong?: string;
   source?: { readonly ids: readonly number[]; readonly move: boolean; readonly keys: readonly number[] };
   dest?: { readonly id: number; readonly after: boolean; readonly count: number; readonly key: number };
 }
@@ -15,15 +17,25 @@ export interface Marks {
 const BLOCKS: Readonly<Record<string, string>> = {
   DD: 'D', RR: 'R', CC: 'C', MM: 'M', OO: 'O', XX: 'X', UCC: 'UC', UCUC: 'UC', LCC: 'LC', LCLC: 'LC',
   MDD: 'MD', MDMD: 'MD', '((': '(', '))': ')', '<<': '<', '>>': '>', [PICK.block]: PICK.line,
+  HXX: 'HX', OOK: 'OK',
 };
 const ALIASES: Readonly<Record<string, string>> = {
   COL: 'COLS', BND: 'BOUNDS', BNDS: 'BOUNDS', BOU: 'BOUNDS', BOUND: 'BOUNDS', TAB: 'TABS',
 };
-const SINGLES = new Set(['I', 'D', 'R', 'C', 'M', 'A', 'B', 'O', 'X', 'F', 'L', 'S', '(', ')', '<', '>', 'UC', 'LC', 'TF', 'TS', 'BOUNDS', 'COLS', 'MASK', 'TABS', 'MD', PICK.line]);
-const LATER = new Set(['TE', 'HX', 'HXX', 'AK', 'BK', 'OK', 'OOK']);
+const SINGLES = new Set(['I', 'D', 'R', 'C', 'M', 'A', 'B', 'O', 'X', 'F', 'L', 'S', '(', ')', '<', '>', 'UC', 'LC', 'TF', 'TS', 'BOUNDS', 'COLS', 'MASK', 'TABS', 'MD', 'TE', 'HX', 'AK', 'BK', 'OK', PICK.line]);
+/** The destination that a copy or move needs, and with which it runs. */
+const FINALS = new Set(['A', 'B', 'O']);
+/**
+ * AK, BK and OK (OOK for a block) are further destinations of the same copy or move. They wait
+ * until a final A, B or O comes after all of them in the file: see "A, AK—Specify an After
+ * destination" in z/OS ISPF Edit and Edit Macros.
+ */
+const MIDDLES = new Set(['AK', 'BK', 'OK']);
+const isDestination = (cmd: string): boolean => FINALS.has(cmd) || MIDDLES.has(cmd);
+const overlays = (cmd: string): boolean => cmd === 'O' || cmd === 'OK';
 const SHIFTS = new Set(['(', ')', '<', '>']);
 const SHOWS = new Set(['F', 'L', 'S']);
-const CHANGES = new Set(['I', 'D', 'R', 'O', '(', ')', '<', '>', 'UC', 'LC', 'TF', 'TS', 'MD', 'M', 'C', 'A', 'B']);
+const CHANGES = new Set(['I', 'D', 'R', 'O', '(', ')', '<', '>', 'UC', 'LC', 'TF', 'TS', 'MD', 'M', 'C', 'A', 'B', 'AK', 'BK', 'OK', 'TE']);
 
 interface Entry {
   readonly id: number;
@@ -44,12 +56,11 @@ function parse(s: EditSession, id: number, raw: string): Entry {
   const index = id === TOP_ID ? -1 : id === BOTTOM_ID ? s.store.length : s.store.indexOf(id);
   const m = /^([A-Z]+|[()<>]{1,2})(\d*)$/.exec(raw);
   const name = m?.[1] ?? '';
-  if (LATER.has(name)) throw at(s, id, 'Not available yet', `Line command ${name} is planned for a later release`);
   const block = name in BLOCKS;
   const cmd = BLOCKS[name] ?? ALIASES[name] ?? name;
   if (!m || (!block && !SINGLES.has(cmd))) throw at(s, id, 'Invalid line command', `"${raw}" is not a line command`);
-  if (id === TOP_ID && !['I', 'A'].includes(name)) throw at(s, id, 'Invalid line command', 'Only I and A can be used on the Top of Data line');
-  if (id === BOTTOM_ID && name !== 'B') throw at(s, id, 'Invalid line command', 'Only B can be used on the Bottom of Data line');
+  if (id === TOP_ID && !['I', 'A', 'AK', 'TE'].includes(name)) throw at(s, id, 'Invalid line command', 'Only I, A, AK and TE can be used on the Top of Data line');
+  if (id === BOTTOM_ID && !['B', 'BK'].includes(name)) throw at(s, id, 'Invalid line command', 'Only B and BK can be used on the Bottom of Data line');
   if (m[2] === '0' && cmd !== 'TF') throw at(s, id, 'Invalid number', 'The number after a line command must be 1 or more');
   return { id, index, cmd, block, n: m[2] ? Number(m[2]) : undefined };
 }
@@ -95,7 +106,7 @@ export function processLineCommands(s: EditSession): { ok: boolean; inserted: bo
 
   const known = (raw: string): boolean => {
     const name = /^([A-Z]+|[()<>]{1,2})\d*$/.exec(commandText(raw))?.[1] ?? '';
-    return name in BLOCKS || name in ALIASES || SINGLES.has(name) || LATER.has(name);
+    return name in BLOCKS || name in ALIASES || SINGLES.has(name);
   };
   // A macro can define its own line commands, so unknown ones wait until it has run.
   const usable = [...s.lineCommands].filter(([, raw]) => !s.macroCommandPending || known(raw));
@@ -108,7 +119,7 @@ export function processLineCommands(s: EditSession): { ok: boolean; inserted: bo
   for (let i = 0; i < entries.length; i++) {
     const e = entries[i]!;
     if (!e.block) {
-      const counted = ['D', 'R', 'C', 'M', 'O', 'X', 'UC', 'LC', 'MD', PICK.line].includes(e.cmd);
+      const counted = ['D', 'R', 'C', 'M', 'O', 'OK', 'X', 'UC', 'LC', 'MD', 'HX', PICK.line].includes(e.cmd);
       // TF owns its whole paragraph, so another command inside it is a conflict.
       const to = e.index < 0 ? e.index : e.cmd === 'TF' ? e.index + Math.max(1, s.paragraphAt(e.index)) - 1 : rangeEnd(s, e.index, counted && e.cmd !== 'R' ? e.n : undefined);
       ops.push({ cmd: e.cmd, from: e.index, to, n: e.n, keys: [e.id] });
@@ -140,9 +151,16 @@ export function processLineCommands(s: EditSession): { ok: boolean; inserted: bo
   }
 
   const sources = ops.filter((o) => o.cmd === 'C' || o.cmd === 'M');
-  const dests = ops.filter((o) => ['A', 'B', 'O'].includes(o.cmd));
+  const finals = ops.filter((o) => FINALS.has(o.cmd));
+  const middles = ops.filter((o) => MIDDLES.has(o.cmd));
   if (sources.length > 1) throw at(s, sources[1]!.keys[0]!, 'Line command conflict', 'Only one copy or move can be pending');
-  if (dests.length > 1) throw at(s, dests[1]!.keys[0]!, 'Line command conflict', 'Only one A, B or O destination can be used');
+  if (finals.length > 1) throw at(s, finals[1]!.keys[0]!, 'Line command conflict', 'Only one A, B or O destination can be used. AK, BK and OK mark further ones');
+  const final = finals[0];
+  // Ops are in the order of the file, so a further destination after the final one is a mistake.
+  const late = final && middles.find((o) => o.from > final.from);
+  if (late) throw at(s, late.keys[0]!, 'Line command conflict', 'The final A, B or O must come after all AK, BK and OK destinations');
+  const entering = ops.filter((o) => o.cmd === 'TE');
+  if (entering.length > 1) throw at(s, entering[1]!.keys[0]!, 'Line command conflict', 'Only one TE can be used at a time');
 
   // Remember lines by identity: earlier commands change the positions of later ones.
   const ids = (o: Operation): number[] => s.store.lines.slice(Math.max(0, o.from), o.to + 1).map((l) => l.id);
@@ -155,30 +173,42 @@ export function processLineCommands(s: EditSession): { ok: boolean; inserted: bo
   // Checked before anything runs, so that a refused Enter keeps the old selection and the data.
   for (const o of planned) {
     if (SHOWS.has(o.cmd) && !s.store.at(o.from)?.excluded) throw at(s, o.keys[0]!, 'Invalid line command', `${o.cmd} can only be used on excluded lines`);
+    if (o.cmd === 'HX' && !s.store.lines.slice(o.from, o.to + 1).some(hasHex)) throw at(s, o.keys[0]!, 'Invalid line command', 'HX can only be used on data lines');
   }
+  const source = planned.find((o) => o.cmd === 'C' || o.cmd === 'M');
+  const destinations = planned.filter((o) => isDestination(o.cmd));
+  const complete = source && final ? destinations : [];
+  // A line that is moved cannot also be a place for itself.
+  const into = source?.cmd === 'M' ? complete.find((d) => !overlays(d.cmd) && source.ids.includes(d.keys[0]!)) : undefined;
+  if (into) throw at(s, into.keys[0]!, 'Line command conflict', 'Lines cannot be moved into themselves');
   if (picks.length) s.picked.set(...picks.map((o) => o.ids));
   for (const o of picks) for (const k of o.keys) s.lineCommands.delete(k);
   let inserted = false;
   for (const o of planned) {
     if (o.cmd === PICK.line) continue;
-    if (sources.some((x) => x.keys === o.keys) || dests.some((x) => x.keys === o.keys)) continue;
+    if (o.cmd === 'C' || o.cmd === 'M' || isDestination(o.cmd)) continue;
     inserted = run(s, o.cmd, o.ids, o.n) || inserted;
     for (const k of o.keys) s.lineCommands.delete(k);
   }
 
-  const source = planned.find((o) => o.cmd === 'C' || o.cmd === 'M');
-  const dest = planned.find((o) => ['A', 'B', 'O'].includes(o.cmd));
-  if (source && dest) {
-    if (dest.cmd === 'O') overlayLines(s, source.ids, dest.ids, source.cmd === 'M');
-    else copyLines(s, source.ids, source.cmd === 'M', dest.keys[0]!, dest.cmd === 'A', dest.n ?? 1);
-    for (const k of [...source.keys, ...dest.keys]) s.lineCommands.delete(k);
+  // Half of an OOK block is a destination that is not complete yet, so the copy waits for it.
+  const waiting = halfBlock !== undefined && MIDDLES.has(halfBlock.cmd);
+  if (source && final && !waiting) {
+    deliver(s, source.ids, source.cmd === 'M', destinations);
+    for (const o of [source, ...destinations]) for (const k of o.keys) s.lineCommands.delete(k);
   } else if (source) {
     s.marks = { pending: 'MOVE/COPY pending', source: { ids: source.ids, move: source.cmd === 'M', keys: source.keys } };
-  } else if (dest) {
+    if (middles.length) s.marks.pendingLong = 'AK, BK and OK need a final A, B or O after them in the file. RESET cancels them.';
+  } else if (final || middles.length) {
     s.marks = { pending: 'MOVE/COPY pending' };
-    if (dest.cmd !== 'O') s.marks.dest = { id: dest.keys[0]!, after: dest.cmd === 'A', count: dest.n ?? 1, key: dest.keys[0]! };
+    // COPY, MOVE and PASTE take one place: further destinations wait for a C or M line command.
+    if (final && final.cmd !== 'O' && !middles.length) s.marks.dest = { id: final.keys[0]!, after: final.cmd === 'A', count: final.n ?? 1, key: final.keys[0]! };
+    if (middles.length) s.marks.pendingLong = 'The destinations wait for a C, CC, M or MM line command. RESET cancels them.';
   }
-  if (halfBlock) s.marks.pending = 'Block command incomplete';
+  if (halfBlock) {
+    s.marks.pending = 'Block command incomplete';
+    delete s.marks.pendingLong;
+  }
   // A command that waits for its other half, and a message about a problem, are more important.
   if (picks.length && !s.marks.pending && !s.message) {
     const text = s.picked.summary();
@@ -198,27 +228,44 @@ export function destinationIndex(s: EditSession, id: number, after: boolean): nu
 }
 
 const isText = (l: EditLine | undefined): l is EditLine => l?.kind === 'data';
+/** Lines that HEX ON shows in hexadecimal. */
+const hasHex = (l: EditLine | undefined): boolean => !l?.excluded && (l?.kind === 'data' || l?.kind === 'insert');
 
-function copyLines(s: EditSession, ids: readonly number[], move: boolean, destId: number, after: boolean, count: number): void {
-  const set = new Set(ids);
-  if (move && set.has(destId)) throw at(s, destId, 'Line command conflict', 'Lines cannot be moved into themselves');
+/**
+ * Copies or moves the source lines to every destination: after A and AK, before B and BK,
+ * and over the lines of O and OK. A count repeats the copy at that place. A move takes the
+ * lines away from their old place once, and the final destination gets the lines themselves,
+ * so that their labels go with them; the other places get copies.
+ */
+function deliver(s: EditSession, sourceIds: readonly number[], move: boolean, dests: readonly { cmd: string; keys: readonly number[]; ids: readonly number[]; n: number | undefined }[]): void {
+  const set = new Set(sourceIds);
   const lines = s.store.lines.filter((l) => set.has(l.id) && isText(l));
-  let index = destinationIndex(s, destId, after);
-  const add: EditLine[] = [];
-  for (let i = 0; i < count; i++) {
-    // The first copy of a move keeps the line itself, so its label goes with it.
-    for (const l of lines) add.push(move && i === 0 ? l : s.store.make(l.text, 'data', { eol: l.eol, excluded: l.excluded }));
-  }
+  const used = new Set<number>();
+  for (const d of dests) if (overlays(d.cmd)) for (const id of overlayLines(s, lines, d.ids)) used.add(id);
+  const places = dests.filter((d) => !overlays(d.cmd));
   if (move) {
-    index -= s.store.lines.slice(0, index).filter((l) => set.has(l.id)).length;
-    s.store.replaceAll(s.store.lines.filter((l) => !set.has(l.id)));
+    // A source that was only partly used for overlays stays, so that no text is lost.
+    const gone = places.length ? set : used;
+    s.store.replaceAll(s.store.lines.filter((l) => !gone.has(l.id)));
   }
-  s.store.splice(index, 0, add);
+  const final = dests.at(-1);
+  for (const d of places) {
+    const destId = d.keys[0]!;
+    const add: EditLine[] = [];
+    for (let i = 0; i < (d.n ?? 1); i++) {
+      // The current text: an overlay may have changed a source line that also is a destination.
+      for (const l of lines) {
+        const now = s.store.at(s.store.indexOf(l.id)) ?? l;
+        add.push(move && i === 0 && d === final ? l : s.store.make(now.text, 'data', { eol: l.eol, excluded: l.excluded }));
+      }
+    }
+    s.store.splice(destinationIndex(s, destId, d.cmd.startsWith('A')), 0, add);
+  }
 }
 
-function overlayLines(s: EditSession, sourceIds: readonly number[], targetIds: readonly number[], move: boolean): void {
-  const sources = sourceIds.map((id) => s.store.at(s.store.indexOf(id))).filter(isText);
-  if (!sources.length) return;
+/** Overlays the targets with the sources, again and again as long as there are targets. Returns the sources it used. */
+function overlayLines(s: EditSession, sources: readonly EditLine[], targetIds: readonly number[]): number[] {
+  if (!sources.length) return [];
   let k = 0;
   for (const id of targetIds) {
     const i = s.store.indexOf(id);
@@ -229,11 +276,7 @@ function overlayLines(s: EditSession, sourceIds: readonly number[], targetIds: r
     // A blank line that only has text of another one now is not what the user picked.
     if (s.picked.has(id)) s.picked.follow([{ line: target, from: [target, { id: source.id, text: overlay('', source.text, s.bounds) }] }]);
   }
-  if (move) {
-    // A source that was not used for the overlay stays, so that no text is lost.
-    const gone = new Set(sources.slice(0, k).map((l) => l.id));
-    s.store.replaceAll(s.store.lines.filter((l) => !gone.has(l.id)));
-  }
+  return sources.slice(0, k).map((l) => l.id);
 }
 
 /** Runs one command on lines given by id. Returns true when it opened insert lines. */
@@ -241,8 +284,8 @@ function run(s: EditSession, cmd: string, wanted: readonly number[], n: number |
   const { store } = s;
   const present = new Set(store.lines.map((l) => l.id));
   const ids = wanted.filter((id) => present.has(id));
-  // Only I works without a line, on the Top of Data marker.
-  if (!ids.length && (cmd !== 'I' || wanted.length)) return false;
+  // Only I and TE work without a line, on the Top of Data marker.
+  if (!ids.length && ((cmd !== 'I' && cmd !== 'TE') || wanted.length)) return false;
   const first = ids[0] === undefined ? -1 : store.indexOf(ids[0]);
   const each = (change: (text: string) => string): void => {
     for (const id of ids) {
@@ -289,6 +332,8 @@ function run(s: EditSession, cmd: string, wanted: readonly number[], n: number |
     case 'UC': each((t) => t.toUpperCase()); return false;
     case 'LC': each((t) => t.toLowerCase()); return false;
     case 'TF': s.textFlow(first, n); return false;
+    case 'HX': s.toggleHex(ids); return false;
+    case 'TE': s.startTextEntry(ids[0] ?? TOP_ID, n); return false;
     case 'TS': s.textSplit(first, s.cursor.id === ids[0] && s.cursor.zone === 'text' ? s.cursor.col : 0, n ?? 1); return true;
     case 'MD':
       for (const id of ids) {

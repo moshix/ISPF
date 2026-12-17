@@ -1,7 +1,9 @@
 import { hasBlocks } from './blocks.ts';
+import { compare } from './compare.ts';
 import { FuzzyMatcher, fuzzyMatcher } from './fuzzy.ts';
 import { destinationIndex } from './linecmd.ts';
 import { hiliteLanguage } from './hilite.ts';
+import { numberFormat, numberOff, numberOn, unnumber, type NumberFormat } from './numbers.ts';
 import { PICK, type MovedText } from './picked.ts';
 import { profileLines } from './profile.ts';
 import {
@@ -82,15 +84,16 @@ const ALIASES: Readonly<Record<string, string>> = {
   L: 'LOCATE', LOC: 'LOCATE', RES: 'RESET', DEL: 'DELETE', PR: 'PROFILE', PRO: 'PROFILE', PROF: 'PROFILE',
   BOUND: 'BOUNDS', BNDS: 'BOUNDS', BND: 'BOUNDS', TAB: 'TABS', HI: 'HILITE', HILIGHT: 'HILITE', NULL: 'NULLS', NUL: 'NULLS', COL: 'COLS',
   CRE: 'CREATE', REP: 'REPLACE', REPL: 'REPLACE', CAN: 'CANCEL', REC: 'RECOVERY', SUB: 'SUBMIT', NUM: 'NUMBER', REN: 'RENUM', SETU: 'SETUNDO', DEF: 'DEFINE',
+  NUMB: 'NUMBER', NONUMBR: 'NONUMBER', NONUMB: 'NONUMBER', NONUM: 'NONUMBER', UNNUMB: 'UNNUMBER', UNNUM: 'UNNUMBER', UNN: 'UNNUMBER',
 };
 const DIRECTIONS = new Set(['NEXT', 'PREV', 'FIRST', 'LAST', 'ALL']);
 const CONTEXTS: Readonly<Record<string, Context>> = {
   CHARS: 'CHARS', CHAR: 'CHARS', PREFIX: 'PREFIX', PRE: 'PREFIX', SUFFIX: 'SUFFIX', SUF: 'SUFFIX', WORD: 'WORD',
 };
-const LATER = new Set(['COMPARE', 'HIDE', 'MOVE', 'NUMBER', 'RENUM', 'UNNUMBER', 'SUBMIT', 'EDIT', 'VIEW', 'BROWSE', 'MODEL', 'NOTES', 'EDITSET']);
+const LATER = new Set(['SUBMIT', 'EDIT', 'VIEW', 'BROWSE', 'MODEL', 'NOTES', 'EDITSET']);
 /** Commands that the application handles through the host. */
 const APPLICATION = new Set(['RETURN', 'THEME', 'KEYS', 'RECOVER', 'SPLIT', 'SWAP', 'START', 'AI']);
-const IGNORED = new Set(['PACK', 'LEVEL', 'VERSION', 'STATS', 'AUTOLIST', 'AUTONUM', 'NOTE', 'SETUNDO', 'NONUMBER', 'SOURCE', 'LF']);
+const IGNORED = new Set(['PACK', 'LEVEL', 'VERSION', 'STATS', 'AUTOLIST', 'NOTE', 'SETUNDO', 'SOURCE', 'LF']);
 
 type Handler = (s: EditSession, args: string, tokens: readonly Token[]) => Promise<number> | number;
 
@@ -471,6 +474,8 @@ function onOff(words: readonly string[], now: boolean): boolean {
 const toggle = (key: 'caps' | 'hex' | 'nulls' | 'tabs' | 'recovery'): Handler => (s, _a, tokens) => {
   const words = wordsIn(tokens).filter((w) => !['STD', 'ALL', 'VERT', 'DATA', 'WARN', 'NOWARN', 'SUSP'].includes(w));
   s.profile[key] = onOff(words, s.profile[key]);
+  // HEX OFF also ends the hexadecimal display of single lines by HX.
+  if (key === 'hex' && !s.profile.hex) s.hexLines.clear();
   s.saveProfile();
   return 0;
 };
@@ -548,13 +553,37 @@ function takeDestination(s: EditSession, tokens: readonly Token[]): { index: num
   throw new CommandError('Enter "A" or "B" line cmd', 'Mark the destination with an A or B line command, or use AFTER or BEFORE with a label');
 }
 
-function addTexts(s: EditSession, index: number, texts: readonly string[]): void {
+function addTexts(s: EditSession, index: number, texts: readonly string[]): EditLine[] {
   const limit = s.profile.lrecl;
   // Text that is too long for fixed-length records is kept and flagged, never cut.
   const add = texts.map((t) => s.store.make(t, 'data', limit && t.length > limit ? { flag: 'ERR' } : {}));
   s.store.splice(index, 0, add);
   if (add.length && !s.isVisible(index)) s.show(index, 0);
   else if (add[0]) s.cursor = { zone: 'lc', id: add[0].id, col: 0 };
+  return add;
+}
+
+const NUMBER_WORDS = new Set(['ON', 'OFF', 'STD', 'COBOL', 'NOSTD', 'NOCOBOL', 'DISPLAY']);
+
+/**
+ * The operands of NUMBER and RENUM. STD or COBOL name the fields; without them the fields
+ * stay as they were, and NOSTD or NOCOBOL take one away. Without fields, number mode is off.
+ */
+function numberOperands(s: EditSession, tokens: readonly Token[], verb: 'NUMBER' | 'RENUM'): { off: boolean; format: NumberFormat; display: boolean } {
+  const words = wordsIn(tokens);
+  const allowed = verb === 'RENUM' ? ['ON', 'STD', 'COBOL', 'DISPLAY'] : [...NUMBER_WORDS];
+  const bad = words.find((w) => !allowed.includes(w));
+  if (bad) throw new CommandError('Invalid operand', `${bad} is not a ${verb} operand. Use ${allowed.join(', ')}`);
+  const has = (w: string): boolean => words.includes(w);
+  if ((has('ON') && has('OFF')) || (has('STD') && has('NOSTD')) || (has('COBOL') && has('NOCOBOL'))) throw new CommandError('Conflicting operands', `${verb} ${words.join(' ')} asks for opposite settings`);
+  const now = numberFormat(s);
+  let std = now.includes('STD');
+  let cobol = now.includes('COBOL');
+  if (has('STD') || has('COBOL')) { std = has('STD'); cobol = has('COBOL'); }
+  if (has('NOSTD')) std = false;
+  if (has('NOCOBOL')) cobol = false;
+  const format: NumberFormat | undefined = std && cobol ? 'STD COBOL' : cobol ? 'COBOL' : std ? 'STD' : undefined;
+  return { off: has('OFF') || !format, format: format ?? now, display: has('DISPLAY') };
 }
 
 /** True when the application asks the user first. A macro decides by itself, as in ISPF. */
@@ -696,6 +725,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     s.store.replaceAll(out);
     if (want('COMMAND', 'COM')) { s.lineCommands.clear(); s.marks = {}; }
     if (want('FIND')) s.highlightFind = false;
+    if (want('HIDE')) s.hideExcluded = false;
     if (keepTop !== undefined) { const i = s.store.indexOf(keepTop); if (i >= 0) s.top = i; }
     s.clampTop();
     return 0;
@@ -859,16 +889,73 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     s.setMessage(`${name} copied`, `${texts.length} lines were copied from ${name}`);
     return 0;
   },
+  /**
+   * MOVE copies a whole file into the data, like COPY. The file is deleted only when this data
+   * is saved with all of the moved lines, and only if it was not changed since: until then
+   * CANCEL, UNDO or a crash cannot lose its text.
+   */
+  MOVE: async (s, _a, t) => {
+    writable(s);
+    if (!s.host.deleteText) throw new CommandError('MOVE not available', 'Files cannot be deleted from this panel. Use COPY');
+    const { index, rest } = takeDestination(s, t);
+    const name = rest[0]?.text;
+    if (!name) throw new CommandError('Enter a file name', 'MOVE needs a member name or a file path');
+    if (rest.length > 1) throw new CommandError('Too many operands', 'MOVE moves a whole file. COPY can take a part of one, with its first and last line');
+    if (s.pendingMoves.some((m) => m.name === name)) throw new CommandError('Already moved', `${name} is deleted when this data is saved. Use COPY to add its lines once more`);
+    const texts = await s.host.readText(name, s);
+    const added = addTexts(s, index, texts);
+    s.pendingMoves.push({ name, ids: added.map((l) => l.id), lines: texts });
+    s.setMessage(`${name} moved`, `${texts.length} lines were moved from ${name}. That file is deleted when this data is saved; until then it stays as it is.`);
+    return 0;
+  },
+  COMPARE: (s, _a, t) => compare(s, t),
+  HIDE: (s, _a, t) => {
+    const words = wordsIn(t);
+    if (words.length !== 1 || !['X', 'EX', 'EXC', 'EXCLUDE', 'EXCLUDED'].includes(words[0]!)) throw new CommandError('Enter HIDE X', 'HIDE X takes away the rows "n LINE(S) NOT DISPLAYED". RESET HIDE shows them again');
+    s.hideExcluded = true;
+    s.clampTop();
+    return 0;
+  },
+  NUMBER: (s, _a, t) => {
+    const o = numberOperands(s, t, 'NUMBER');
+    if (o.off) numberOff(s, o.format);
+    else numberOn(s, o, false);
+    return 0;
+  },
+  NONUMBER: (s, _a, t) => {
+    if (t.length) throw new CommandError('Invalid operand', 'NONUMBER takes no operands');
+    numberOff(s);
+    return 0;
+  },
+  RENUM: (s, _a, t) => {
+    const o = numberOperands(s, t, 'RENUM');
+    numberOn(s, o, true);
+    return 0;
+  },
+  UNNUMBER: (s, _a, t) => {
+    if (t.length) throw new CommandError('Invalid operand', 'UNNUMBER takes no operands');
+    const kept = unnumber(s);
+    if (kept) s.setMessage('Some fields kept', `${kept} number field(s) held text, not a number, and were not blanked`, 'warning');
+    return 0;
+  },
+  AUTONUM: (s, _a, t) => {
+    s.profile.autonum = onOff(wordsIn(t), s.profile.autonum);
+    s.saveProfile();
+    return 0;
+  },
   CREATE: createOrReplace('create'),
   REPLACE: createOrReplace('replace'),
   SAVE: async (s, _a, t) => {
     s.forceSave = wordsIn(t).includes('FORCE');
+    let notes: string[];
     try {
-      await s.save();
+      notes = await s.save();
     } finally {
       s.forceSave = false;
     }
-    s.setMessage(`${s.name.slice(-20)} saved`, `${s.name} was saved`);
+    // Files of MOVE are deleted after the save; one that could not be is said.
+    const kept = notes.some((n) => n.includes(' kept: '));
+    s.setMessage(kept ? 'Moved file kept' : `${s.name.slice(-20)} saved`, [`${s.name} was saved`, ...notes].join('. '), kept ? 'warning' : 'info');
     return 0;
   },
   END: async (s) => {

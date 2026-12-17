@@ -8,6 +8,8 @@ export interface Style {
   /** Input fields get a slightly lighter background, as in ISPF emulator themes. */
   readonly input?: boolean;
   readonly reverse?: boolean;
+  /** Underscored, as the line number before lines that HIDE took away. */
+  readonly underline?: boolean;
 }
 
 export interface Run extends Style {
@@ -64,7 +66,7 @@ export type InputEvent =
   | { readonly type: 'resize'; readonly rows: number; readonly cols: number };
 
 const SAME = (a: Style, b: Style): boolean =>
-  a.fg === b.fg && !!a.input === !!b.input && !!a.reverse === !!b.reverse;
+  a.fg === b.fg && !!a.input === !!b.input && !!a.reverse === !!b.reverse && !!a.underline === !!b.underline;
 
 /** What the screen shows for a single character. Only the display changes: the file's text is never touched. */
 export function displayChar(ch: string): string {
@@ -159,7 +161,7 @@ export class Grid {
         const b = styles[c];
         if (a && (c === chars.length || !b || !SAME(a, b))) {
           const cells = chars.slice(start, c);
-          const run: Run = { text: cells.join(''), fg: a.fg, input: !!a.input, reverse: !!a.reverse };
+          const run: Run = { text: cells.join(''), fg: a.fg, input: !!a.input, reverse: !!a.reverse, ...(a.underline ? { underline: true } : {}) };
           runs.push(cells.every((cell) => cell.length === 1) ? run : { ...run, cells });
           start = c;
         }

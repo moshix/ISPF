@@ -21,6 +21,8 @@ export interface EditLine {
   readonly labels?: readonly Label[];
   /** Came from an I command, so Enter opens another line after it. */
   readonly fresh?: boolean;
+  /** An information line of COMPARE: the other file's text of a changed line, or of one that is gone. */
+  readonly compared?: 'CHG' | 'MDL';
 }
 
 /** Is told about each change of the order or the kind of lines, right after it. */

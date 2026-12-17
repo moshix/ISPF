@@ -1,8 +1,10 @@
 import { BlockFinder, blockLines, hasBlocks } from './blocks.ts';
+import { COMPARE_LABEL } from './compare.ts';
 import { Grid, messageText, type Color, type InputEvent, type ScreenFrame, type Style } from './frame.ts';
 import { detectLanguage, highlighter } from './hilite.ts';
 import { LongText, MIN_COLS, MIN_ROWS, drawCommandLine, drawTitleRow, fitting, type CommandLine } from './layout.ts';
 import { processLineCommands, type Marks } from './linecmd.ts';
+import { autonumber, checkNumberMode, numberBounds, numberNewLines, shownNumber } from './numbers.ts';
 import { PickedLines, type PickState } from './picked.ts';
 import { clearsLineCommands, executePrimary, isMacroName, splitCommands } from './primary.ts';
 import { defaultProfile, type EditProfile, type HiliteLanguage } from './profile.ts';
@@ -10,7 +12,8 @@ import type { FuzzyMatcher } from './fuzzy.ts';
 import { CommandError, nextHit, type Columns, type Context, type Direction, type LetterCase, type SearchString } from './search.ts';
 import { LineStore, type EditLine, type Label } from './store.ts';
 import { columnShift, dataShift, flow, paragraphLength, splitAtBounds, type Bounds } from './text.ts';
-import { clusterEnd, clusterStart, columnMap, eachCluster, isPlain, keepEnd, sliceColumns, textColumns, typeInto } from './width.ts';
+import { entryLines, entryRows, indexAt as entryIndexAt, placeOf, reach, type EntryPlace, type EntryRow } from './textentry.ts';
+import { clusterEnd, clusterStart, codePointWidth, columnMap, eachCluster, isPlain, keepEnd, padColumns, sliceColumns, textColumns, typeInto } from './width.ts';
 
 export interface LoadedLine {
   readonly text: string;
@@ -28,6 +31,11 @@ export interface EditHost {
   save(session: EditSession): Promise<void>;
   readText(name: string, session: EditSession): Promise<string[]>;
   writeText(name: string, lines: readonly string[], mode: 'create' | 'replace', session: EditSession): Promise<void>;
+  /**
+   * Deletes the file that MOVE took its lines from, if it still holds exactly `lines`.
+   * Throws CommandError when it cannot, and the file then stays. Without it MOVE is refused.
+   */
+  deleteText?(name: string, lines: readonly string[], session: EditSession): Promise<void>;
   clipboardWrite(name: string, lines: readonly string[]): Promise<void>;
   clipboardRead(name: string): Promise<readonly string[] | undefined>;
   clipboardList(): readonly string[];
@@ -44,13 +52,18 @@ export interface EditHost {
   saveProfile(profile: EditProfile): void;
 }
 
-export type Zone = 'cmd' | 'scroll' | 'lc' | 'text';
+/** `te` is the area of the TE line command, whose place is kept in the text entry itself. */
+export type Zone = 'cmd' | 'scroll' | 'lc' | 'text' | 'te';
 export interface Cursor {
   zone: Zone;
   /** Line id for the lc and text zones; TOP_ID or BOTTOM_ID for the markers. */
   id: number;
   /** For text this is an index into the line, not a screen column: see columnMap(). */
   col: number;
+  /** In the first or second HEX row of the line, on the digits of the character at `col`. */
+  hex?: 1 | 2;
+  /** In the second column of a wide character, which has its digits in two columns. */
+  half?: 0 | 1;
 }
 export const TOP_ID = -1;
 export const BOTTOM_ID = -2;
@@ -76,13 +89,49 @@ interface UndoEntry {
   readonly group: number;
   readonly cursor: Cursor;
   readonly picked: PickState | undefined;
+  /** Number mode, which NUMBER, RENUM and UNNUMBER change together with the lines. */
+  readonly numbering: Numbering;
+}
+type Numbering = Pick<EditProfile, 'number' | 'numberFormat' | 'numberDisplay'>;
+
+/** A MOVE whose file is deleted when the session is saved with all of its lines. */
+interface PendingMove {
+  readonly name: string;
+  readonly ids: readonly number[];
+  readonly lines: readonly string[];
 }
 interface ScreenRow {
-  readonly type: 'top' | 'bottom' | 'line' | 'excluded' | 'hex' | 'ruler' | 'empty';
+  readonly type: 'top' | 'bottom' | 'line' | 'excluded' | 'hex' | 'ruler' | 'empty' | 'te';
   readonly index: number;
   readonly count: number;
   readonly part?: number;
 }
+
+/** The TE line command was entered: text typed into its area becomes lines with the next Enter. */
+interface TextEntry {
+  /** The line after which the text goes; TOP_ID for the top of the data. */
+  readonly after: number;
+  /** Array index of that line when TE began, for the case that the line is gone. */
+  readonly at: number;
+  /** Rows that TEn asked for; without a count the area fills the window. */
+  readonly rows: number | undefined;
+  /** The typed text, with a line break where the cursor went below its end: see textentry.ts. */
+  text: string;
+  /** String index of the cursor in the text. */
+  index: number;
+  /** A place of the cursor after the end of a piece, where typing first adds blanks or rows. */
+  spot: EntryPlace | undefined;
+  /** Rows of the area above the window, or -1 when the window shows the area from its first row. */
+  skip: number;
+  /** Earlier texts, for the undo key while in the area. */
+  readonly history: { readonly text: string; readonly index: number }[];
+  /** The kind of the last change: typing on is one step for undo. */
+  step: string;
+  /** The cursor moved or the text changed, so the window has to show the cursor. */
+  moved: boolean;
+}
+/** Array index of the rows of the TE area: no line has it. */
+const ENTRY_INDEX = -3;
 
 const FLAG_TEXT: Readonly<Record<string, string>> = {
   note: '=NOTE=', msg: '==MSG>', info: '======', cols: '=COLS>',
@@ -155,6 +204,33 @@ export class EditSession {
   readonly lineCommands = new Map<number, string>();
   /** C, M, A, B or O commands that still wait for their other half. */
   marks: Marks = {};
+  /** Lines that the HX line command shows in hexadecimal while HEX is OFF. HEX OFF clears it. */
+  readonly hexLines = new Set<number>();
+  /** The TE line command waits for its text. */
+  private te: TextEntry | undefined;
+  /** Changes of the text typed for TE, which are no change of the lines yet. */
+  private entryChanges = 0;
+  /**
+   * Goes up with every change of the lines and of the text typed for TE: when it is the same,
+   * the recovery copy written for it is still right. Both parts only grow, so their sum does too.
+   */
+  get textVersion(): number {
+    return this.store.version + this.entryChanges;
+  }
+
+  /**
+   * The data lines as a recovery copy keeps them: with the text typed for TE where Enter would
+   * put it, flowed as Enter would flow it. Text entry goes on unchanged.
+   */
+  recoveryTexts(): string[] {
+    const texts = this.dataLines().map((l) => l.text);
+    const added = this.te ? this.entryTexts(this.te) : [];
+    if (!added.length) return texts;
+    const end = this.entryEnd();
+    // The new lines come after the data lines up to the line of TE.
+    texts.splice(end < 0 ? 0 : this.store.numberAt(end), 0, ...added);
+    return texts;
+  }
   readonly definitions = new Map<string, { kind: 'MACRO' | 'ALIAS' | 'NOP' | 'DISABLED'; target: string }[]>();
   /** Nesting level of the running macro; 0 when the user is in control. */
   macroLevel = 0;
@@ -172,6 +248,12 @@ export class EditSession {
   insertedLines = false;
   /** SAVE FORCE overwrites a file that another program changed. */
   forceSave = false;
+  /** HIDE X: excluded lines take no row, and the line before them has its number underscored. */
+  hideExcluded = false;
+  /** Files that MOVE read. Each is deleted only when a save has written all of its lines. */
+  readonly pendingMoves: PendingMove[] = [];
+  /** The store version that number mode last looked at. */
+  private readonly numbered = { version: -1 };
   rows = 24;
   cols = 80;
 
@@ -213,6 +295,7 @@ export class EditSession {
     this.store.replaceAll(lines.map((l) => this.store.make(l.text, 'data', l.eol === undefined ? {} : { eol: l.eol })));
     this.saved = this.store.snapshot();
     this.refreshLanguage();
+    checkNumberMode(this);
   }
 
   refreshLanguage(): void {
@@ -225,6 +308,9 @@ export class EditSession {
 
   get bounds(): Bounds {
     const fixed = this.profile.lrecl || Infinity;
+    // In number mode the default bounds leave out the number fields.
+    const numbered = numberBounds(this.profile);
+    if (numbered) return { left: numbered.left, right: Math.min(numbered.right, fixed) };
     return { left: this.profile.left - 1, right: Math.min(this.profile.right || Infinity, fixed) };
   }
 
@@ -249,6 +335,8 @@ export class EditSession {
   }
 
   isDirty(): boolean {
+    // Text typed for TE is no line yet, but it must not be lost.
+    if (this.te?.text.trim()) return true;
     const now = this.store.lines;
     if (now === this.saved) return false;
     // Front ends ask after every key, and comparing a large file takes time.
@@ -266,12 +354,45 @@ export class EditSession {
     this.saved = this.store.snapshot();
   }
 
-  async save(): Promise<void> {
+  /** The text of the data lines as they were last loaded or saved: the copy on disk. */
+  savedLines(): string[] {
+    return this.saved.filter((l) => l.kind === 'data').map((l) => l.text);
+  }
+
+  /** Saves, and then deletes the files of MOVE whose lines were written. Returns what happened to them. */
+  async save(): Promise<string[]> {
     if (this.readOnly) throw new CommandError('Read only', 'SAVE is not allowed in browse');
+    autonumber(this);
     // Taken before the wait, so that later typing still counts as a change.
     const written = this.store.snapshot();
     await this.host.save(this);
     this.saved = written;
+    return this.finishMoves(written);
+  }
+
+  /** A moved file goes only when all of its lines are in the saved data, unchanged: after UNDO or an edit of them it stays. */
+  private async finishMoves(written: readonly EditLine[]): Promise<string[]> {
+    if (!this.pendingMoves.length) return [];
+    const present = new Map<number, string>();
+    for (const l of written) if (l.kind === 'data') present.set(l.id, l.text);
+    const notes: string[] = [];
+    for (const move of [...this.pendingMoves]) {
+      if (!move.ids.every((id) => present.has(id))) continue;
+      // Edits keep the ids of the lines, so the text is compared too. An edited copy keeps the file, and MOVE no longer waits for it.
+      if (!move.ids.every((id, i) => present.get(id) === move.lines[i])) {
+        this.pendingMoves.splice(this.pendingMoves.indexOf(move), 1);
+        notes.push(`${move.name} kept: the moved lines were changed before the save`);
+        continue;
+      }
+      this.pendingMoves.splice(this.pendingMoves.indexOf(move), 1);
+      try {
+        await this.host.deleteText?.(move.name, move.lines, this);
+        notes.push(`${move.name} deleted`);
+      } catch (e) {
+        notes.push(e instanceof CommandError ? `${move.name} kept: ${e.long}` : `${move.name} kept: ${String(e)}`);
+      }
+    }
+    return notes;
   }
 
   saveProfile(): void {
@@ -287,7 +408,7 @@ export class EditSession {
     const lines = this.store.snapshot();
     // Scrolling and other steps without a change must not use up the history.
     if (this.undoStack.at(-1)?.lines === lines) this.undoStack.pop();
-    this.undoStack.push({ lines, group: this.group, cursor: { ...this.cursor }, picked: this.picked.save() });
+    this.undoStack.push({ lines, group: this.group, cursor: { ...this.cursor }, picked: this.picked.save(), numbering: this.numbering() });
     if (this.undoStack.length > UNDO_LIMIT) this.undoStack.shift();
   }
 
@@ -302,7 +423,7 @@ export class EditSession {
     while (this.undoStack.at(-1)?.lines === now) this.undoStack.pop();
     let entry = this.undoStack.pop();
     if (!entry) return false;
-    this.redoStack.push({ lines: now, group: entry.group, cursor: { ...this.cursor }, picked: this.picked.save() });
+    this.redoStack.push({ lines: now, group: entry.group, cursor: { ...this.cursor }, picked: this.picked.save(), numbering: this.numbering() });
     while (wholeInteraction && this.undoStack.at(-1)?.group === entry.group) {
       entry = this.undoStack.pop() ?? entry;
     }
@@ -319,14 +440,24 @@ export class EditSession {
     this.dropStaleRedo();
     const entry = this.redoStack.pop();
     if (!entry) return false;
-    this.undoStack.push({ lines: this.store.snapshot(), group: entry.group, cursor: { ...this.cursor }, picked: this.picked.save() });
+    this.undoStack.push({ lines: this.store.snapshot(), group: entry.group, cursor: { ...this.cursor }, picked: this.picked.save(), numbering: this.numbering() });
     this.restore(entry);
     return true;
+  }
+
+  private numbering(): Numbering {
+    const { number, numberFormat, numberDisplay } = this.profile;
+    return { number, numberFormat, numberDisplay };
   }
 
   private restore(entry: UndoEntry): void {
     this.store.restore(entry.lines);
     this.picked.restore(entry.picked);
+    const now = this.numbering();
+    if ((Object.keys(now) as (keyof Numbering)[]).some((k) => now[k] !== entry.numbering[k])) {
+      Object.assign(this.profile, entry.numbering);
+      this.saveProfile();
+    }
     this.redoVersion = this.store.version;
     this.markKey = '';
     if (this.store.indexOf(entry.cursor.id) >= 0) this.cursor = { ...entry.cursor };
@@ -401,17 +532,23 @@ export class EditSession {
   /** Index of the row after (or before) the row at `index`, treating an excluded block as one row. */
   step(index: number, direction: 1 | -1): number {
     const line = this.store.at(index);
+    let next: number;
     if (direction === 1) {
       const end = line?.excluded ? this.excludedRun(index)[1] : index;
-      return Math.min(this.store.length, end + 1);
+      next = Math.min(this.store.length, end + 1);
+    } else {
+      const before = index - 1;
+      next = this.store.at(before)?.excluded ? this.excludedRun(before)[0] : Math.max(-1, before);
     }
-    const before = index - 1;
-    return this.store.at(before)?.excluded ? this.excludedRun(before)[0] : Math.max(-1, before);
+    // After HIDE an excluded block takes no row, so a step goes over it.
+    while (this.hideExcluded && this.store.at(next)?.excluded) next = direction === 1 ? this.excludedRun(next)[1] + 1 : this.excludedRun(next)[0] - 1;
+    return next;
   }
 
   private rowHeight(index: number): number {
     const line = this.store.at(index);
-    return this.profile.hex && line && !line.excluded && (line.kind === 'data' || line.kind === 'insert') ? 4 : 1;
+    const hex = line && (this.profile.hex || this.hexLines.has(line.id));
+    return hex && !line.excluded && (line.kind === 'data' || line.kind === 'insert') ? 4 : 1;
   }
 
   clampTop(): void {
@@ -425,26 +562,42 @@ export class EditSession {
     if (this.showCols) out.push({ type: 'ruler', index: -1, count: 0 });
     const total = this.rows - 2;
     let i = this.top;
+    const { te } = this;
+    // The TE area comes after the rows of its line. Without a count it fills the window.
+    const end = te ? this.entryEnd() : -2;
+    const area = (from: number): void => {
+      const height = this.entryHeight();
+      for (let r = from; out.length < total && (r < height || te?.rows === undefined); r++) out.push({ type: 'te', index: ENTRY_INDEX, count: 0, part: r });
+    };
+    if (te && te.skip >= 0) {
+      // Scrolled into the area: the lines above it are out of the window.
+      area(te.skip);
+      i = end + 1;
+    }
     while (out.length < total) {
       if (i > this.store.length) {
         out.push({ type: 'empty', index: i, count: 0 });
         continue;
       }
+      let last = i;
       if (i < 0) out.push({ type: 'top', index: -1, count: 0 });
       else if (i === this.store.length) out.push({ type: 'bottom', index: i, count: 0 });
       else if (this.store.at(i)?.excluded) {
         const [a, b] = this.excludedRun(i);
-        out.push({ type: 'excluded', index: a, count: b - a + 1 });
+        if (!this.hideExcluded) out.push({ type: 'excluded', index: a, count: b - a + 1 });
+        last = b;
       } else {
         out.push({ type: 'line', index: i, count: 1 });
         for (let p = 1; p < this.rowHeight(i) && out.length < total; p++) out.push({ type: 'hex', index: i, count: 1, part: p });
       }
+      if (te && te.skip < 0 && last === end && i < this.store.length) area(0);
       i = i === this.store.length ? i + 1 : this.step(i, 1);
     }
     return out;
   }
 
   private idAt(row: ScreenRow): number {
+    if (row.type === 'te') return 0;
     return row.type === 'top' ? TOP_ID : row.type === 'bottom' ? BOTTOM_ID : this.store.at(row.index)?.id ?? 0;
   }
 
@@ -479,6 +632,8 @@ export class EditSession {
 
   /** Scrolls only when the line is off screen. */
   private showLine(index: number): void {
+    // A window that is scrolled into the TE area shows no line above it.
+    if (this.te && this.te.skip >= 0 && !this.isVisible(index)) this.te.skip = -1;
     // ISPF shows a line found off screen as the second data line.
     if (!this.isVisible(index)) this.top = this.step(index, -1);
     // With HEX ON the line before it can fill a low window.
@@ -630,7 +785,10 @@ export class EditSession {
       case 'text': this.type_(event.text); break;
       case 'paste': this.pasteText(event.text); break;
       case 'mouse': this.mouse(event.action, event.at.row, event.at.col); break;
-      case 'wheel': this.scroll(event.lines > 0 ? 'DOWN' : 'UP', String(Math.abs(event.lines))); break;
+      case 'wheel':
+        if (this.te) this.scrollEntry(event.lines > 0, Math.abs(event.lines));
+        else this.scroll(event.lines > 0 ? 'DOWN' : 'UP', String(Math.abs(event.lines)));
+        break;
       case 'resize': this.resize(event.rows, event.cols); break;
       case 'edit': await this.editAction(event.action); break;
       case 'function': await this.runKey(keys(event.number)); break;
@@ -643,6 +801,10 @@ export class EditSession {
         }
     }
     if (event.type === 'resize') return;
+    if (this.te?.moved) {
+      this.te.moved = false;
+      if (this.cursor.zone === 'te') this.revealEntry();
+    }
     // Nobody should type into a line that cannot be seen. After scrolling the cursor goes to a
     // visible line. When HEX or COLS took rows, the line of the cursor comes back into view.
     if (this.top === top && this.cursorIndex() >= 0) this.showLine(this.cursorIndex());
@@ -667,6 +829,12 @@ export class EditSession {
       this.layout = this.buildLayout();
     }
     if (zone === 'text') this.showColumn();
+    if (this.te) {
+      // A place after the end of the text stays inside the narrower area.
+      const { spot } = this.te;
+      if (spot && spot.col >= this.entryWidth) this.te.spot = { row: spot.row, col: this.entryWidth - 1 };
+      if (zone === 'te') this.revealEntry();
+    }
   }
 
   /** New, empty files open with blank insert lines that fill the screen. */
@@ -683,6 +851,13 @@ export class EditSession {
     if (!command) return;
     const typed = this.command.trim();
     const verb = command.trim().split(/\s+/)[0]?.toUpperCase() ?? '';
+    const scrollAmount = /^(\d+|M|MAX|P|PAGE|H|HALF|C|CSR|D|DATA)$/i;
+    if (this.te && ['UP', 'DOWN', 'LEFT', 'RIGHT'].includes(verb) && (!typed || scrollAmount.test(typed))) {
+      // Scrolling keeps text entry going, so that the rest of a long area can be reached.
+      this.command = '';
+      if (verb === 'UP' || verb === 'DOWN') this.scrollEntry(verb === 'DOWN', this.entryScrollRows(typed || command.trim().split(/\s+/)[1] || this.scrollAmount));
+      return;
+    }
     if (['UP', 'DOWN', 'LEFT', 'RIGHT'].includes(verb)) {
       if (!typed || /^(\d+|M|MAX|P|PAGE|H|HALF|C|CSR|D|DATA)$/i.test(typed)) {
         this.command = '';
@@ -719,11 +894,17 @@ export class EditSession {
     this.asked = false;
     this.endStep();
     this.anchor = undefined;
+    // Every Enter and command ends text entry first, so that its text is in the file for them.
+    const entered = this.te !== undefined;
+    if (entered) {
+      this.checkpoint('');
+      this.finishTextEntry();
+    }
     const wasText = this.cursor.zone === 'text';
     const at = this.cursorIndex();
 
     // The optional modern mode: Enter in the data area starts a new line.
-    if (this.options.enterMode === 'newline' && wasText && at >= 0 && !this.readOnly && !typedCommand.trim() && !this.lineCommands.size) {
+    if (this.options.enterMode === 'newline' && !entered && wasText && at >= 0 && !this.readOnly && !typedCommand.trim() && !this.lineCommands.size) {
       this.breakLine(at);
       return;
     }
@@ -784,8 +965,10 @@ export class EditSession {
       }
     }
     if (this.marks.pending && !this.message) {
-      this.setMessage(this.marks.pending, 'A line command is waiting for its other half. RESET cancels it.', 'warning');
+      this.setMessage(this.marks.pending, this.marks.pendingLong ?? 'A line command is waiting for its other half. RESET cancels it.', 'warning');
     }
+    // New lines get sequence numbers in number mode; not right after UNDO, which restored the lines exactly.
+    if (this.store.version !== this.redoVersion) numberNewLines(this, this.numbered);
     const redoable = this.store.version === this.redoVersion;
     if (!failed && !scrolling && !this.insertedLines) this.finishInserts(wasText ? at : -1);
     this.fillEmpty();
@@ -945,7 +1128,8 @@ export class EditSession {
     this.store.splice(index, 0, add);
     const first = add[0];
     if (!first) return;
-    this.cursor = { zone: 'text', id: first.id, col: indent };
+    // In number mode typing starts after the numbers at the left, so that they stay free.
+    this.cursor = { zone: 'text', id: first.id, col: Math.max(indent, numberBounds(this.profile)?.left ?? 0) };
     if (!this.isVisible(index)) this.top = this.step(this.top, 1);
     if (!this.isVisible(index)) this.show(index, indent);
   }
@@ -1122,12 +1306,385 @@ export class EditSession {
     return right ? line.padEnd(right - 1) + '>' : line;
   }
 
+  // ------------------------------------------------- HX and the HEX rows
+
+  /** HX: shows data lines in hexadecimal while HEX is OFF, or again as text when they are shown so. */
+  toggleHex(ids: readonly number[]): void {
+    for (const id of ids) {
+      const line = this.store.at(this.store.indexOf(id));
+      if (!line || line.excluded || (line.kind !== 'data' && line.kind !== 'insert')) continue;
+      if (!this.hexLines.delete(id)) this.hexLines.add(id);
+    }
+  }
+
+  /** Puts the cursor in a HEX row on the digits of a screen column of the text. */
+  private setHexColumn(column: number): void {
+    const map = columnMap(this.cursorText);
+    const index = map.toIndex(Math.max(0, column));
+    this.cursor.col = index;
+    this.cursor.half = Math.max(0, column) > map.toColumn(index) ? 1 : 0;
+  }
+
+  /** Left and Right go one column, through both columns of a wide character. */
+  private stepHex(direction: 1 | -1): void {
+    const column = columnMap(this.cursorText).toColumn(this.cursor.col) + (this.cursor.half ?? 0) + direction;
+    if (column < 0) this.cursor = { zone: 'lc', id: this.cursor.id, col: LC_WIDTH - 1 };
+    else this.setHexColumn(column);
+  }
+
+  private moveHex(key: string): void {
+    const column = columnMap(this.cursorText).toColumn(this.cursor.col) + (this.cursor.half ?? 0);
+    switch (key) {
+      case 'Left': case 'Backspace': this.stepHex(-1); break;
+      case 'Right': this.stepHex(1); break;
+      case 'Home':
+        if (column > 0) this.setHexColumn(0);
+        else this.cursor = { zone: 'cmd', id: 0, col: 0 };
+        break;
+      case 'End': this.setHexColumn(textColumns(this.cursorText.trimEnd())); break;
+      // The digits are typed over. Deleting one would change the characters after it.
+      default: this.alarm = true;
+    }
+    if (this.cursor.zone === 'text') this.showColumn();
+  }
+
+  /**
+   * Typing a hex digit in a HEX row changes that digit of the character above it. Each column
+   * holds two digits, one in each row, so a wide character has four. Past the end of the line
+   * the digits of a blank (20) are changed. Where question marks stand for a character whose
+   * code has no room, nothing can be typed.
+   */
+  private typeHex(typed: string): void {
+    for (const ch of typed) {
+      const c = this.cursor;
+      const index = this.cursorIndex();
+      const line = this.editable(index);
+      if (!line || !c.hex) return;
+      if (!/^[0-9a-f]$/i.test(ch)) { this.alarm = true; return; }
+      const text = line.text.padEnd(c.col + 1);
+      const [from, to] = columnMap(text).cluster(c.col);
+      const cluster = text.slice(from, to);
+      const columns = textColumns(cluster);
+      const code = cluster.length === 1 ? cluster.charCodeAt(0) : Infinity;
+      if (code >= 256 ** columns) { this.alarm = true; return; }
+      const digits = [...code.toString(16).toUpperCase().padStart(2 * columns, '0')];
+      digits[2 * (c.half ?? 0) + c.hex - 1] = ch.toUpperCase();
+      const value = parseInt(digits.join(''), 16);
+      // Half of a surrogate pair is no character in UTF-8, and a mark without width would join the character before it.
+      // Control characters other than tab are refused too: a line feed, carriage return or line separator would split the line when it is saved.
+      const control = (value < 0x20 && value !== 0x09) || (value >= 0x7f && value <= 0x9f) || value === 0x2028 || value === 0x2029;
+      if ((value >= 0xd800 && value <= 0xdfff) || control || codePointWidth(value) === 0) {
+        this.alarm = true;
+        if (control) this.setMessage('No control character', `X'${value.toString(16).toUpperCase().padStart(2, '0')}' is a control character, which would change the lines of the file`, 'error');
+        return;
+      }
+      this.checkpoint(`hex${line.id}`);
+      const typedBefore = this.typed.has(line.id);
+      this.setText(index, text.slice(0, from) + String.fromCharCode(value) + text.slice(to));
+      // CAPS would change the character at the next Enter, though it was given by its code.
+      if (!typedBefore) this.typed.delete(line.id);
+      this.stepHex(1);
+    }
+    this.showColumn();
+  }
+
+  // ----------------------------------------------------------- text entry
+
+  /** True while the TE line command takes typed text into its area. */
+  get inTextEntry(): boolean {
+    return this.te !== undefined;
+  }
+
+  /** TE: opens the area for text entry after line `id`, or after the top of the data. */
+  startTextEntry(id: number, rows: number | undefined): void {
+    this.te = { after: id, at: id === TOP_ID ? -1 : this.store.indexOf(id), rows, text: '', index: 0, spot: undefined, skip: -1, history: [], step: '', moved: true };
+    this.cursor = { zone: 'te', id, col: 0 };
+  }
+
+  /** The area takes the whole row, also the columns of the line numbers, as in ISPF. */
+  private get entryWidth(): number {
+    return Math.max(1, this.cols - 1);
+  }
+
+  /** Index of the last line before the area: the end of a hidden block, or -1 for the top of the data. */
+  private entryEnd(): number {
+    const te = this.te;
+    if (!te || te.after === TOP_ID) return -1;
+    let i = this.store.indexOf(te.after);
+    // Should the line be gone, the text goes to its place.
+    if (i < 0) i = Math.min(te.at, this.store.length - 1);
+    return this.store.at(i)?.excluded ? this.excludedRun(i)[1] : i;
+  }
+
+  private areaCache: { text: string; width: number; rows: EntryRow[] } | undefined;
+  /** Rows of the typed text in the width of the window. */
+  private areaRows(): EntryRow[] {
+    const te = this.te;
+    if (!te) return [];
+    const width = this.entryWidth;
+    if (this.areaCache?.text !== te.text || this.areaCache.width !== width) this.areaCache = { text: te.text, width, rows: entryRows(te.text, width) };
+    return this.areaCache.rows;
+  }
+
+  /** Row and column of the cursor in the area. After a full row it waits at the start of the next one. */
+  private entryPlace(): EntryPlace {
+    const te = this.te;
+    if (!te) return { row: 0, col: 0 };
+    if (te.spot) return te.spot;
+    const p = placeOf(te.text, this.areaRows(), te.index);
+    return p.col >= this.entryWidth ? { row: p.row + 1, col: 0 } : p;
+  }
+
+  /** Rows of the area: those that TEn asked for, and more when the text or the cursor needs them. */
+  private entryHeight(): number {
+    const te = this.te;
+    if (!te) return 0;
+    return Math.max(te.rows ?? 1, this.areaRows().length, this.entryPlace().row + 1);
+  }
+
+  private setEntryPlace(place: EntryPlace): void {
+    const te = this.te;
+    if (!te) return;
+    const index = entryIndexAt(te.text, this.areaRows(), place);
+    te.spot = index === undefined ? place : undefined;
+    if (index !== undefined) te.index = index;
+    te.step = '';
+    te.moved = true;
+  }
+
+  /** First index of the line before the area, or -1 for the top of the data. */
+  private entryStart(): number {
+    return this.entryStartOf(this.entryEnd());
+  }
+
+  private entryStartOf(end: number): number {
+    return end >= 0 && this.store.at(end)?.excluded ? this.excludedRun(end)[0] : end;
+  }
+
+  /** Scrolls so that the row of the cursor in the area can be seen. */
+  private revealEntry(): void {
+    const te = this.te;
+    if (!te) return;
+    const { row } = this.entryPlace();
+    const shown = (): boolean => this.buildLayout().some((r) => r.type === 'te' && r.part === row);
+    if (shown()) return;
+    if (te.skip >= 0 && row < te.skip) {
+      te.skip = row;
+      return;
+    }
+    // The line of TE at the top, then the area as far down as needed.
+    te.skip = -1;
+    this.top = this.entryStart();
+    if (shown()) return;
+    te.skip = Math.max(0, row - (this.rows - 2 - (this.showCols ? 1 : 0)) + 1);
+  }
+
+  /** UP and DOWN scroll through the lines above the area and through the area itself. */
+  private scrollEntry(down: boolean, rows: number): void {
+    const te = this.te;
+    if (!te) return;
+    const start = this.entryStart();
+    for (let i = 0; i < rows; i++) {
+      if (down) {
+        if (te.skip >= 0) {
+          if (te.skip >= this.entryHeight() - 1) break;
+          te.skip++;
+        } else if (this.top >= start) te.skip = 0;
+        else this.top = this.step(this.top, 1);
+      } else if (te.skip > 0) te.skip--;
+      else if (te.skip === 0) {
+        te.skip = -1;
+        this.top = start;
+      } else if (this.top > -1) this.top = this.step(this.top, -1);
+      else break;
+    }
+  }
+
+  /** Rows for a scroll amount, as the SCROLL field gives it. */
+  private entryScrollRows(amount: string): number {
+    const page = this.dataRows;
+    const a = amount.toUpperCase();
+    if (/^\d+$/.test(a)) return Number(a);
+    if (a.startsWith('H')) return Math.max(1, Math.floor(page / 2));
+    if (a.startsWith('D')) return Math.max(1, page - 1);
+    if (a.startsWith('M')) return this.store.length + this.entryHeight() + 1;
+    return page;
+  }
+
+  /** Records the text for the undo key, once for each run of the same kind of change. */
+  private entryStep(kind: string): void {
+    const te = this.te;
+    if (!te || te.step === kind) return;
+    te.step = kind;
+    te.history.push({ text: te.text, index: te.index });
+    if (te.history.length > UNDO_LIMIT) te.history.shift();
+  }
+
+  /** The undo key in the area takes back typing there. The lines of the file wait until the text is in. */
+  private undoEntry(): void {
+    const te = this.te;
+    const last = te?.history.pop();
+    if (!te || !last) { this.setMessage('No more to undo', 'Only the typing in the text entry area can be undone now. Enter ends text entry.'); return; }
+    te.text = last.text;
+    this.entryChanges++;
+    te.index = last.index;
+    te.spot = undefined;
+    te.step = '';
+    te.moved = true;
+  }
+
+  /** Typing changes only the piece of the cursor, so that overtyping never takes a line break. */
+  private typeEntry(typed: string, insert: boolean): void {
+    const te = this.te;
+    if (!te) return;
+    this.entryStep('type');
+    if (te.spot) {
+      const r = reach(te.text, this.areaRows(), te.spot);
+      te.text = r.text;
+      te.index = r.index;
+      te.spot = undefined;
+    }
+    const start = te.index === 0 ? 0 : te.text.lastIndexOf('\n', te.index - 1) + 1;
+    const found = te.text.indexOf('\n', te.index);
+    const end = found < 0 ? te.text.length : found;
+    const piece = te.text.slice(start, end);
+    const next = typeInto(piece, clusterStart(piece, te.index - start), typed, insert);
+    te.text = te.text.slice(0, start) + next.text + te.text.slice(end);
+    this.entryChanges++;
+    te.index = start + next.at;
+    te.moved = true;
+  }
+
+  /** Removes text of the area from index `from` to `to`; a line break joins two pieces. */
+  private eraseEntry(from: number, to: number): void {
+    const te = this.te;
+    if (!te || to <= from) return;
+    this.entryStep('erase');
+    te.text = te.text.slice(0, from) + te.text.slice(to);
+    this.entryChanges++;
+    te.index = from;
+    te.moved = true;
+  }
+
+  /** Keys in the area move over its rows and columns as on a screen. */
+  private moveEntry(key: string): void {
+    const te = this.te;
+    if (!te) return;
+    const width = this.entryWidth;
+    const p = this.entryPlace();
+    const { text } = te;
+    const cluster = columnMap(text).cluster(te.index);
+    const atPieceEnd = te.index >= text.length || text.charAt(te.index) === '\n';
+    switch (key) {
+      case 'Up':
+        if (p.row > 0) this.setEntryPlace({ row: p.row - 1, col: p.col });
+        else this.leaveEntry(key, p.col);
+        break;
+      case 'Down':
+        // A counted area ends: below it are the lines of the file. Without a count it goes on.
+        if (te.rows !== undefined && p.row + 1 >= this.entryHeight()) this.leaveEntry(key, p.col);
+        else this.setEntryPlace({ row: p.row + 1, col: p.col });
+        break;
+      case 'Left':
+        if (p.col > 0) this.setEntryPlace({ row: p.row, col: p.col - 1 });
+        else if (p.row > 0) this.setEntryPlace({ row: p.row - 1, col: width - 1 });
+        break;
+      case 'Right':
+        if (!te.spot && !atPieceEnd) {
+          te.index = cluster[1];
+          te.step = '';
+          te.moved = true;
+        } else this.setEntryPlace(p.col + 1 < width ? { row: p.row, col: p.col + 1 } : { row: p.row + 1, col: 0 });
+        break;
+      case 'Tab': this.setEntryPlace({ row: p.row + 1, col: 0 }); break;
+      case 'BackTab': this.setEntryPlace({ row: p.col > 0 ? p.row : Math.max(0, p.row - 1), col: 0 }); break;
+      case 'Home': this.cursor = { zone: 'cmd', id: 0, col: 0 }; break;
+      case 'End':
+        te.index = text.length;
+        te.spot = undefined;
+        te.moved = true;
+        break;
+      case 'Backspace':
+        if (te.spot) this.moveEntry('Left');
+        else if (te.index > 0) this.eraseEntry(columnMap(text).cluster(te.index - 1)[0], te.index);
+        break;
+      case 'Delete':
+        if (!te.spot && te.index < text.length) this.eraseEntry(te.index, text.charAt(te.index) === '\n' ? te.index + 1 : cluster[1]);
+        break;
+      case 'EraseEof': {
+        const found = text.indexOf('\n', te.index);
+        if (!te.spot) this.eraseEntry(te.index, found < 0 ? text.length : found);
+        break;
+      }
+      case 'Insert': this.insertMode = !this.insertMode; break;
+    }
+  }
+
+  /** Up from the first row, or down from the last row of a counted area, goes to the line there. */
+  private leaveEntry(key: 'Up' | 'Down', col: number): void {
+    const at = this.layout.findIndex((r) => r.type === 'te' && r.part === this.entryPlace().row);
+    if (at < 0) return;
+    const delta = key === 'Down' ? 1 : -1;
+    let row = at + delta;
+    while (['hex', 'ruler'].includes(this.layout[row]?.type ?? '')) row += delta;
+    const next = this.layout[row];
+    if (!next || next.type === 'empty' || next.type === 'te') return;
+    this.place(row + 2, col + 1);
+  }
+
+  /**
+   * Ends text entry: the text becomes lines after the line of TE, flowed between the bounds.
+   * The caller has recorded the state for UNDO.
+   */
+  private finishTextEntry(): void {
+    const te = this.te;
+    if (!te) return;
+    const end = this.entryEnd();
+    const scrolled = te.skip >= 0;
+    const texts = this.entryTexts(te);
+    this.te = undefined;
+    // Also when no line comes of it: the recovery copy may still hold the typed blanks.
+    this.entryChanges++;
+    const inArea = this.cursor.zone === 'te';
+    if (!texts.length) {
+      const line = this.store.at(end);
+      if (inArea) this.cursor = line ? { zone: 'lc', id: line.id, col: 0 } : { zone: 'cmd', id: 0, col: 0 };
+      if (scrolled) this.top = this.entryStartOf(end);
+      return;
+    }
+    const limit = this.profile.lrecl;
+    // Text that is too long for fixed-length records is kept and flagged, never cut.
+    const add = texts.map((t) => this.store.make(t, 'data', limit && t.length > limit ? { flag: 'ERR' } : {}));
+    this.store.splice(end + 1, 0, add);
+    const last = add.at(-1);
+    if (inArea && last) this.cursor = { zone: 'lc', id: last.id, col: 0 };
+    if (scrolled) this.top = this.entryStartOf(end);
+    this.showLine(end + add.length);
+  }
+
+  /** The lines that the text typed for TE becomes. */
+  private entryTexts(te: TextEntry): string[] {
+    const b = this.bounds;
+    // As TF without a count: the right bound, or the width of the window.
+    const right = Math.max(b.left + 1, b.right === Infinity ? this.cols - TEXT_COL : b.right);
+    return entryLines(te.text, b, right, this.profile.maskLine).map((t) => (this.profile.caps ? t.toUpperCase() : t));
+  }
+
   // ---------------------------------------------------------- cursor keys
 
   private screenPosition(): { row: number; col: number } {
     const c = this.cursor;
     if (c.zone === 'cmd') return { row: 1, col: this.commandLine.col + columnMap(this.command).toColumn(c.col) - this.commandShift };
     if (c.zone === 'scroll') return { row: 1, col: (this.commandLine.scroll ?? this.commandLine.col) + c.col };
+    if (c.zone === 'te') {
+      const p = this.te ? this.entryPlace() : { row: -1, col: 0 };
+      const at = this.layout.findIndex((r) => r.type === 'te' && r.part === p.row);
+      return at < 0 ? { row: 1, col: this.commandLine.col } : { row: at + 2, col: 1 + p.col };
+    }
+    if (c.zone === 'text' && c.hex) {
+      const at = this.layout.findIndex((r) => r.type === 'hex' && r.part === c.hex && this.idAt(r) === c.id);
+      if (at >= 0) return { row: at + 2, col: this.textCol + columnMap(this.cursorText).toColumn(c.col) + (c.half ?? 0) - this.left };
+    }
     const i = this.layout.findIndex((r) => (r.type === 'line' || r.type === 'top' || r.type === 'bottom' || r.type === 'excluded') && this.idAt(r) === c.id);
     if (i < 0) return { row: 1, col: this.commandLine.col };
     return { row: i + 2, col: c.zone === 'lc' ? 1 + c.col : this.textCol + columnMap(this.cursorText).toColumn(c.col) - this.left };
@@ -1143,6 +1700,20 @@ export class EditSession {
       return;
     }
     let r = Math.min(row - 2, this.layout.length - 1);
+    const clicked = this.layout[r];
+    if (clicked?.type === 'te' && this.te) {
+      // The whole row belongs to the area, also the columns of the line numbers.
+      this.cursor = { zone: 'te', id: this.te.after, col: 0 };
+      this.setEntryPlace({ row: clicked.part ?? 0, col: Math.max(0, Math.min(this.entryWidth - 1, col - 1)) });
+      return;
+    }
+    // The two rows of digits under a line: typing there changes the characters, as in ISPF.
+    const line = clicked?.type === 'hex' && clicked.part !== 3 && col >= this.textCol ? this.store.at(clicked.index) : undefined;
+    if (clicked && line) {
+      this.cursor = { zone: 'text', id: line.id, col: 0, hex: clicked.part === 1 ? 1 : 2 };
+      this.setHexColumn(this.left + col - this.textCol);
+      return;
+    }
     while (r > 0 && ['empty', 'hex', 'ruler'].includes(this.layout[r]?.type ?? '')) r--;
     const at = this.layout[r];
     if (!at || at.type === 'ruler') return;
@@ -1165,18 +1736,28 @@ export class EditSession {
     if (this.cursor.zone === 'lc' && leaves && this.store.at(this.cursorIndex())) {
       this.cursor = { zone: 'text', id: this.cursor.id, col: this.indexAt(this.cursorText, this.left) };
     }
-    if (this.cursor.zone === 'text') this.anchor ??= { id: this.cursor.id, col: this.cursor.col };
+    if (this.cursor.zone === 'text' && !this.cursor.hex) this.anchor ??= { id: this.cursor.id, col: this.cursor.col };
     if (this.anchor) this.place(Math.max(2, row), Math.max(this.textCol, col));
   }
 
   private move(key: string, shift: boolean): void {
     this.layout = this.buildLayout();
+    if (this.cursor.zone === 'te' && this.te) {
+      this.moveEntry(key);
+      return;
+    }
+    // Tab leaves the HEX rows like the text of the line.
+    if (this.cursor.hex && (key === 'Tab' || key === 'BackTab')) this.cursor = { zone: this.cursor.zone, id: this.cursor.id, col: this.cursor.col };
     const c = this.cursor;
     const arrows = ['Up', 'Down', 'Left', 'Right', 'Home', 'End'];
     if (arrows.includes(key)) {
       this.endStep();
-      if (shift && c.zone === 'text') this.anchor ??= { id: c.id, col: c.col };
+      if (shift && c.zone === 'text' && !c.hex) this.anchor ??= { id: c.id, col: c.col };
       else this.anchor = undefined;
+    }
+    if (c.zone === 'text' && c.hex && key !== 'Up' && key !== 'Down' && key !== 'Insert' && key !== 'Escape') {
+      this.moveHex(key);
+      return;
     }
     const line = this.store.at(this.cursorIndex());
     switch (key) {
@@ -1215,7 +1796,9 @@ export class EditSession {
     const p = this.screenPosition();
     const delta = key === 'Down' ? 1 : -1;
     let row = p.row + delta;
-    while (['hex', 'ruler'].includes(this.layout[row - 2]?.type ?? '')) row += delta;
+    // From the text the cursor goes through the two rows of digits of HEX; the dashes under them are no field.
+    const passes = (r: ScreenRow | undefined): boolean => r?.type === 'ruler' || (r?.type === 'hex' && (this.cursor.zone !== 'text' || r.part === 3));
+    while (passes(this.layout[row - 2])) row += delta;
     const next = this.layout[row - 2];
     if (key === 'Down' && (!next || next.type === 'empty')) {
       if (next || this.top >= this.store.length) return;
@@ -1232,7 +1815,8 @@ export class EditSession {
     const column = c.zone === 'text' ? kept ?? p.col - this.textCol + this.left : undefined;
     this.place(row, p.col);
     if (column === undefined || this.cursor.zone !== 'text') return;
-    this.cursor.col = this.indexAt(this.cursorText, column);
+    if (this.cursor.hex) this.setHexColumn(column);
+    else this.cursor.col = this.indexAt(this.cursorText, column);
     this.goal = { id: this.cursor.id, col: this.cursor.col, column };
   }
 
@@ -1264,7 +1848,7 @@ export class EditSession {
 
   /** Tab skips the stars at TOP OF DATA, unless a file without lines has no other place for a command. */
   private isTabStop(row: (typeof this.layout)[number]): boolean {
-    if (['hex', 'ruler', 'empty'].includes(row.type)) return false;
+    if (['hex', 'ruler', 'empty', 'te'].includes(row.type)) return false;
     return this.idAt(row) !== TOP_ID || !this.store.length;
   }
 
@@ -1301,6 +1885,8 @@ export class EditSession {
   }
 
   private type_(text: string, insert = false): void {
+    // Nothing typed changes nothing: otherwise a place after the end of a line would get blanks.
+    if (!text) return;
     const c = this.cursor;
     if (c.zone === 'cmd') {
       const next = typeInto(this.command, c.col, text, this.insertMode);
@@ -1318,6 +1904,14 @@ export class EditSession {
     }
     if (c.zone === 'lc') {
       this.typeLineCommand(text);
+      return;
+    }
+    if (c.zone === 'te') {
+      this.typeEntry(text, insert || this.insertMode);
+      return;
+    }
+    if (c.hex) {
+      this.typeHex(text);
       return;
     }
     if (this.anchor) this.deleteSelection();
@@ -1341,9 +1935,9 @@ export class EditSession {
   /** False where typing always replaces: line commands, the scroll amount, and BOUNDS and TABS lines. */
   private insertsHere(): boolean {
     const { zone } = this.cursor;
-    if (zone === 'cmd') return true;
+    if (zone === 'cmd' || zone === 'te') return true;
     const kind = this.store.at(this.cursorIndex())?.kind;
-    return zone === 'text' && kind !== 'bnds' && kind !== 'tabs';
+    return zone === 'text' && !this.cursor.hex && kind !== 'bnds' && kind !== 'tabs';
   }
 
   private typeLineCommand(text: string): void {
@@ -1481,6 +2075,15 @@ export class EditSession {
 
   /** `insert` keeps the text of the line also while typing replaces text. */
   private pasteText(text: string, insert = false): void {
+    if (this.cursor.zone === 'te') {
+      // Lines of the clipboard stay apart, as if the cursor had gone to the next row.
+      this.typeEntry(text.replace(/\r\n?/g, '\n').replace(/\t/g, ' '), true);
+      return;
+    }
+    if (this.cursor.hex) {
+      this.typeHex(text);
+      return;
+    }
     const parts = text.replace(/\r\n?/g, '\n').split('\n');
     if (this.cursor.zone !== 'text') {
       // One line is a command for the command line; everything else is text for the file.
@@ -1546,7 +2149,10 @@ export class EditSession {
 
   private async editAction(action: 'undo' | 'redo' | 'cut' | 'copy' | 'selectAll'): Promise<void> {
     switch (action) {
-      case 'undo': if (!this.undo(false)) this.setMessage('No more to undo'); break;
+      case 'undo':
+        if (this.te) this.undoEntry();
+        else if (!this.undo(false)) this.setMessage('No more to undo');
+        break;
       case 'redo': if (!this.redo()) this.setMessage('No more to redo'); break;
       case 'copy':
       case 'cut': {
@@ -1626,12 +2232,18 @@ export class EditSession {
     // selection. Reversed cells can be seen in every theme, also in one color or without any.
     const picked = this.picked.any && this.rowPicked(row);
     const prefix = (base: string, fg: Color = 'red'): void => {
-      const lcStyle: Style = { fg: typed ? 'red' : fg, input: true, ...(picked ? { reverse: true } : {}) };
+      const lcStyle: Style = { fg: typed ? 'red' : fg, input: true, ...(picked ? { reverse: true } : {}), ...(this.hidesAfter(row) ? { underline: true } : {}) };
       g.put(at, 1, base.padEnd(LC_WIDTH).slice(0, LC_WIDTH), lcStyle);
       if (typed) [...typed].forEach((ch, i) => { if (ch !== UNTYPED) g.put(at, 1 + i, ch, lcStyle); });
     };
     const w = this.textWidth;
     if (row.type === 'empty') return;
+    if (row.type === 'te') {
+      const r = this.areaRows()[row.part ?? 0];
+      const text = r && this.te ? this.te.text.slice(r.start, r.end) : '';
+      g.put(at, 1, padColumns(text, this.entryWidth), { fg: 'green', input: true });
+      return;
+    }
     if (row.type === 'ruler') {
       g.put(at, 1, '=COLS>', { fg: 'red' });
       g.put(at, this.textCol, ruler(this.left, w), { fg: 'white' });
@@ -1660,15 +2272,18 @@ export class EditSession {
       return;
     }
     if (line.kind === 'insert') prefix("''''''");
+    else if (line.kind === 'info' && line.compared) prefix(`==${line.compared}>`);
     else if (line.kind !== 'data') prefix(FLAG_TEXT[line.kind] ?? '');
     else if (this.labelOf(line)) prefix(this.labelOf(line)?.name ?? '');
     else if (line.flag) prefix(`==${line.flag}>`);
     // As in ISPF, only the line with the cursor has a red number.
-    else prefix(String(this.store.numberAt(row.index)).padStart(LC_WIDTH, '0').slice(-LC_WIDTH), this.cursor.zone !== 'cmd' && this.cursor.id === line.id ? 'red' : picked ? 'yellow' : 'green');
+    else prefix(shownNumber(this, line.text) ?? String(this.store.numberAt(row.index)).padStart(LC_WIDTH, '0').slice(-LC_WIDTH), this.cursor.zone !== 'cmd' && this.cursor.id === line.id ? 'red' : picked ? 'yellow' : 'green');
 
     const editable = !this.readOnly && ['data', 'insert', 'bnds', 'tabs', 'mask'].includes(line.kind);
     const text = line.kind === 'cols' ? ruler(0, Math.max(this.left + w, 80)) : line.text;
-    const fg: Color = line.kind === 'data' || line.kind === 'insert' ? 'green' : line.kind === 'note' ? 'blue' : 'white';
+    // As in ISPF, lines with a label of COMPARE are blue and have no language colors.
+    const compared = line.kind === 'data' && !!line.labels?.some((x) => x.level === 0 && COMPARE_LABEL.test(x.name));
+    const fg: Color = compared ? 'blue' : line.kind === 'data' || line.kind === 'insert' ? 'green' : line.kind === 'note' ? 'blue' : 'white';
     const base: Style = { fg, input: editable };
     g.put(at, this.textCol, sliceColumns(text, this.left, w), base);
     if (line.kind !== 'data') return;
@@ -1682,11 +2297,17 @@ export class EditSession {
     };
     // Lines are never changed in place, so the highlight also ends when this one is edited.
     const arrived = this.arrived?.line === line;
-    for (const s of color(row.index)) paint(s.start, s.end, (x) => ({ ...x, fg: s.fg }));
+    if (!compared) for (const s of color(row.index)) paint(s.start, s.end, (x) => ({ ...x, fg: s.fg }));
     if (arrived) g.restyle(at, this.textCol, w, (x) => ({ ...x, fg: 'white', reverse: true }));
     // FIND with the operand for picked lines marks nothing outside of them.
     const hits = this.find?.picked && !picked ? undefined : matcher?.(line.text);
     for (const [a, b] of hits ?? []) paint(a, b, (x) => ({ ...x, fg: 'white', reverse: !arrived }));
+  }
+
+  /** After HIDE: true for the row of the line before excluded lines, whose number is then underscored. */
+  private hidesAfter(row: ScreenRow): boolean {
+    if (!this.hideExcluded || (row.type !== 'line' && row.type !== 'top')) return false;
+    return !!this.store.at(row.index + 1)?.excluded;
   }
 
   /** True for a picked line, and for hidden lines of which at least one is picked. */

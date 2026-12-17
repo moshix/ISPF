@@ -1,0 +1,10 @@
+)BODY
+%--------------------------------  HELLO  --------------------------------
+%COMMAND ===>_ZCMD
++
++Your name ===>_NAME                +
++
++Enter a name and press Enter. F3 ends.
+)PROC
+  VER (&NAME,NB)
+)END

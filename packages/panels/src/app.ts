@@ -2,8 +2,8 @@ import { access, constants, copyFile, mkdir, realpath, rename, rm, stat } from '
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { CommandError, MIN_COLS, MIN_ROWS, THEMES, keepEnd, keepStart, themeById, type EditSession, type Color, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
-import { fileTarget, libraryPath, listFolder, memberTarget, pathTarget, patternMatcher, resolveTarget, sameFile, searchFiles, showTime, TIME_WIDTH, type DataSet, type FileEntry, type LibraryConfig, type SearchHit, type SearchResult, type Settings, type Target } from '@ispf/files';
-import { MacroRunner, createEngine, programEnvironment } from '@ispf/macro';
+import { fileTarget, libraryPath, listFolder, memberTarget, parseDataSet, pathTarget, patternMatcher, resolveTarget, sameFile, searchFiles, showTime, TIME_WIDTH, type DataSet, type FileEntry, type LibraryConfig, type SearchHit, type SearchResult, type Settings, type Target } from '@ispf/files';
+import { MacroRunner, createEngine, programEnvironment, type DialogResult, type PanelRun, type PopupPlace } from '@ispf/macro';
 import type { AppOptions, AppPort, FileToOpen, OpenOptions } from './contract.ts';
 import { DEFAULT_MODEL, OPENAI_URL } from './aiclient.ts';
 import { AiScreen } from './aiscreen.ts';
@@ -14,6 +14,7 @@ import { VERSION } from './version.ts';
 import type { FormRow } from './formlayout.ts';
 import { FormScreen, ListScreen, note, type ListColumns, type ListItem, type Navigator, type Screen } from './screen.ts';
 import { CommandScreen } from './commandscreen.ts';
+import { PanelScreen } from './panelscreen.ts';
 import { TutorialScreen } from './tutorialscreen.ts';
 import { SEARCH_ROWS, readSearch, rememberSearch, searchMessage, searchValues, type SearchRequest } from './searchpanel.ts';
 
@@ -63,6 +64,19 @@ interface Region {
   readonly top: number;
   readonly rows: number;
 }
+/**
+ * A macro that waits for the user: for a panel of ISPEXEC DISPLAY, or for a file that ISREDIT
+ * EDIT opened. Keys go to the panels meanwhile, while the macro holds the event queue.
+ */
+interface Wait {
+  /** True when the user is done, for example when the file of EDIT was left. */
+  readonly over: () => boolean;
+  /** Lets the macro go on. */
+  readonly finish: () => void;
+  /** The panel that the macro waits for, or the one under the files that it opened: =X stops there. */
+  readonly base: Screen | undefined;
+  pumping: boolean;
+}
 const MAX_SCREENS = 8;
 /** A part of a split screen with fewer rows is not usable. */
 const MIN_PART = MIN_ROWS;
@@ -90,6 +104,10 @@ export class App implements AppPort, Navigator {
   private output: string[] = [];
   private outputSize = 0;
   private answering = false;
+  /** Macros that wait for the user, the innermost one last. */
+  private waits: Wait[] = [];
+  /** Number of edit sessions that ended with a save, for the return code of ISREDIT EDIT. */
+  private saves = 0;
   /** The user stopped a macro, so REXX's own report of that is not shown. */
   private halted = false;
   private searching: AbortController | undefined;
@@ -111,11 +129,14 @@ export class App implements AppPort, Navigator {
       () => createEngine(this.settings.rexxEngine, options.helper, this.settings.rexxPath),
       () => this.settings.macroFolders,
       { shared: new Map(), profile: profileVariables, saveProfile: () => state.saveVariables(Object.fromEntries(profileVariables)) },
-      { say: (t) => this.say(t), pull: () => this.ask() },
+      {
+        say: (t) => this.say(t), pull: () => this.ask(),
+        dialog: { panelFolders: () => this.settings.panelFolders, display: (run, popup) => this.display(run, popup) },
+      },
     );
     this.services = {
       state, nav: this, clipboards: new Map(), consumed: undefined,
-      inUse: (path, except) => this.inUse(path, except),
+      inUse: (path, except, readOnlyToo) => this.inUse(path, except, readOnlyToo),
       locate: (name, near) => this.locate(name, near),
       clipboardRead: () => options.clipboard.read(),
       clipboardWrite: (t) => options.clipboard.write(t),
@@ -128,6 +149,7 @@ export class App implements AppPort, Navigator {
         this.unseen = true;
       },
       openAi: (screen, question, check) => this.openAi(screen, question, check),
+      nested: (screen, verb, operand) => this.nested(screen, verb, operand),
       arrival: (event) => this.arrived.get(event) ?? 0,
       wasShown: (screen, event) => this.wasShown(screen, event),
     };
@@ -457,6 +479,12 @@ export class App implements AppPort, Navigator {
       void this.answer();
       return;
     }
+    // So do a macro's panel and the files that its EDIT opened.
+    if (this.working && this.waits.length) {
+      this.enqueue(event);
+      void this.pump();
+      return;
+    }
     this.enqueue(event);
     void this.drain();
   }
@@ -490,6 +518,32 @@ export class App implements AppPort, Navigator {
     } finally {
       this.answering = false;
     }
+  }
+
+  /**
+   * Gives waiting events to the panels while the innermost macro waits for the user. A key
+   * there can start a macro that waits too; that one gets a pump of its own, and this one goes
+   * on when it is done.
+   */
+  private async pump(): Promise<void> {
+    const wait = this.waits.at(-1);
+    if (!wait || wait.pumping) return;
+    wait.pumping = true;
+    try {
+      while (this.waits.at(-1) === wait && !this.prompt && !this.exited) {
+        const e = this.queue.shift();
+        if (!e) return;
+        await this.deliver(e);
+        this.settleWaits();
+      }
+    } finally {
+      wait.pumping = false;
+    }
+  }
+
+  /** Ends the waits whose user is done, from the innermost one. */
+  private settleWaits(): void {
+    for (const w of [...this.waits].reverse()) if (w.over()) w.finish();
   }
 
   private async drain(): Promise<void> {
@@ -540,6 +594,8 @@ export class App implements AppPort, Navigator {
     this.queue = [];
     this.halted = this.runner.running;
     this.runner.interrupt();
+    // Panels of the macros close; files that their EDIT opened stay, with what was typed in them.
+    for (const w of [...this.waits].reverse()) w.finish();
     this.searching?.abort();
     // End a PULL as well, so that the macro's panel closes.
     const answer = this.prompt;
@@ -635,8 +691,14 @@ export class App implements AppPort, Navigator {
 
   /** Leaves every open panel, saving edits through END, and then goes to `path`, such as 3.4. */
   private async jump(path: string): Promise<void> {
+    const bases = new Set(this.waits.map((w) => w.base));
     while (this.stack.length) {
       const top = this.stack.at(-1);
+      // A macro waits for this panel, or runs in the file under the ones that it opened: it must go on first.
+      if (top && bases.has(top)) {
+        top.message = note('Jump stopped here', 'A macro of this panel is still running. It goes on now; jump again when it has ended.', 'warning');
+        return;
+      }
       if (top instanceof EditScreen && !top.session.closed) {
         top.jump = path;
         await top.session.execute('END');
@@ -665,6 +727,15 @@ export class App implements AppPort, Navigator {
     const owner = this.ownerOf(screen);
     owner.stack = owner.stack.filter((s) => s !== screen);
     const { closed } = screen.session;
+    if (closed === 'saved') this.saves++;
+    // A macro that waits for this file goes on; a jump must not end the file in which it runs.
+    const waited = this.waits.some((w) => w.base !== undefined && w.base === owner.stack.at(-1));
+    this.settleWaits();
+    if (screen.jump && waited) {
+      const top = owner.stack.at(-1);
+      if (top) top.message = note('Jump stopped here', 'A macro of this file is still running. It goes on now; jump again when it has ended.', 'warning');
+      return;
+    }
     if (screen.jump) {
       this.activate(owner);
       await this.jump(screen.jump.replace(/^=/, ''));
@@ -835,7 +906,7 @@ export class App implements AppPort, Navigator {
     const s = this.settings;
     return this.form({
       title: 'ENVIRON SETTINGS', topic: 'SETTINGS', focus: 'root',
-      values: { root: s.libraryRoot, rexx: s.rexxPath, macros: s.macroFolders.join(', '), engine: /^regina$/i.test(s.rexxEngine) ? 'REGINA' : s.rexxEngine },
+      values: { root: s.libraryRoot, rexx: s.rexxPath, macros: s.macroFolders.join(', '), panels: s.panelFolders.join(', '), engine: /^regina$/i.test(s.rexxEngine) ? 'REGINA' : s.rexxEngine },
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
@@ -843,6 +914,8 @@ export class App implements AppPort, Navigator {
         '                        (P53.WORK.JCL(TEST) is P53/WORK/JCL/TEST in it)',
         ' MACRO FOLDERS     ===> «macros____________________________________________»',
         '                        (Separate several folders with commas)',
+        ' PANEL FOLDERS     ===> «panels____________________________________________»',
+        '                        (Panels of ISPEXEC DISPLAY; messages in their msgs)',
         ' REXX ENGINE       ===> «engine____________________________________________»',
         '                        (REGINA, or the path of an engine program)',
         ' REXX LIBRARY      ===> «rexx______________________________________________»',
@@ -862,6 +935,7 @@ export class App implements AppPort, Navigator {
         // Another engine gets this text as it was typed.
         s.rexxPath = regina && form.get('rexx') ? path(form.get('rexx')) : form.get('rexx');
         s.macroFolders = form.get('macros').split(',').map((m) => m.trim()).filter(Boolean).map(path);
+        s.panelFolders = form.get('panels').split(',').map((m) => m.trim()).filter(Boolean).map(path);
         if (this.persist()) form.message = note('Settings saved');
       },
     });
@@ -957,12 +1031,18 @@ export class App implements AppPort, Navigator {
     this.push(screen);
   }
 
-  private entryPanel(browse: boolean): Screen {
+  /** Option 1 or 2; with `command`, the Edit Command Entry panel of EDIT, VIEW or BROWSE without a name in an edit session. */
+  private entryPanel(browse: boolean, command?: string): Screen {
     const f = this.settings.fields;
     const verb = browse ? 'BROWSE' : 'EDIT';
     const ids = ['project', 'group1', 'group2', 'group3', 'group4', 'type', 'member'];
+    // END of the file that it opens goes back to the edit session, as the manual says, and not to this panel.
+    const replace = (form: FormScreen): void => {
+      const owner = this.ownerOf(form);
+      if (command && owner.stack.at(-1) instanceof EditScreen && owner.stack.at(-1) !== form) owner.stack = owner.stack.filter((x) => x !== form);
+    };
     return this.form({
-      title: `${verb} - ENTRY PANEL`, topic: 'ENTRY', focus: f['project'] && f['group1'] && f['type'] ? 'member' : 'project',
+      title: command ? `${command} COMMAND - ENTRY PANEL` : `${verb} - ENTRY PANEL`, topic: 'ENTRY', focus: f['project'] && f['group1'] && f['type'] ? 'member' : 'project',
       values: Object.fromEntries(ids.map((id) => [id, f[id] ?? ''])),
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
@@ -991,7 +1071,7 @@ export class App implements AppPort, Navigator {
         if (other) {
           const target = await resolveTarget(other, this.library, this.options.cwd);
           if ((await stat(target.path).catch(() => undefined))?.isDirectory()) await this.showFolder(target.path, browse ? 'B' : 'E', options);
-          else await this.edit(target, options);
+          else { await this.edit(target, options); replace(form); }
           return;
         }
         for (const id of ['project', 'group1', 'type']) if (!form.get(id)) return form.fail(id, `Enter ${id.replace('1', '')}`, 'Fill in PROJECT, GROUP and TYPE, or the path of a file');
@@ -1001,8 +1081,94 @@ export class App implements AppPort, Navigator {
         const sets = groups.map((g): DataSet => ({ qualifiers: [form.get('project'), ...g.split('.'), form.get('type')] }));
         const member = form.get('member');
         if (!member || /[*%]/.test(member)) await this.memberList(sets, member || '*', options);
-        else await this.openMember(sets, member, options);
+        else { await this.openMember(sets, member, options); replace(form); }
       },
+    });
+  }
+
+  /**
+   * EDIT, VIEW and BROWSE in an edit session: a member of the same library, a data set, a path
+   * relative to the folder of the file, or the entry panel without a name. In a macro, ISREDIT
+   * EDIT waits until the user has left the files that it opened: 0 when one was saved, else 4.
+   */
+  private async nested(screen: EditScreen, verb: 'EDIT' | 'VIEW' | 'BROWSE', operand: string): Promise<number> {
+    const inMacro = screen.session.macroLevel > 0;
+    // The file of an initial macro is not on the screen yet, so nothing can be opened above it.
+    if (this.opening) throw new CommandError('Not in an initial macro', `${verb} works after the file is open`, 20);
+    if (inMacro && !operand.trim()) throw new CommandError('Member name required', `ISREDIT ${verb} needs a member name or a pattern`, 12);
+    const owner = this.ownerOf(screen);
+    this.activate(owner);
+    const base = owner.stack.at(-1);
+    const saves = this.saves;
+    try {
+      await this.openNested(screen, verb, operand.trim());
+    } catch (e) {
+      // ISREDIT EDIT has its own return code for a member in use.
+      if (inMacro && e instanceof CommandError && e.short === 'File in use') throw new CommandError(e.short, e.long, 14);
+      throw e;
+    }
+    if (!inMacro) return 0;
+    if (owner.stack.at(-1) !== base) {
+      // Keys typed ahead must not change a file that the user has not seen yet.
+      this.queue = [];
+      this.unseen = true;
+      this.options.onChange();
+    }
+    await new Promise<void>((resolve) => {
+      const wait: Wait = {
+        base, pumping: false,
+        over: () => !base || !owner.stack.includes(base) || owner.stack.at(-1) === base,
+        finish: () => { this.waits = this.waits.filter((w) => w !== wait); resolve(); },
+      };
+      this.waits.push(wait);
+      this.settleWaits();
+    });
+    return verb === 'EDIT' && this.saves === saves ? 4 : 0;
+  }
+
+  private async openNested(screen: EditScreen, verb: 'EDIT' | 'VIEW' | 'BROWSE', name: string): Promise<void> {
+    const browse = verb !== 'EDIT';
+    if (!name) { this.push(this.entryPanel(browse, verb)); return; }
+    const near = screen.target;
+    const ds = /^(.*)\(.*\)$/.exec(near.name)?.[1];
+    if (/[*%]/.test(name)) {
+      // A member pattern shows a member list, of this library or of a data set in quotes.
+      const quoted = parseDataSet(name);
+      if (quoted?.member) await this.memberList([{ qualifiers: quoted.qualifiers }], quoted.member, { browse });
+      else if (ds && /^[\w@#$*%-]{1,8}$/.test(name)) await this.memberList([{ qualifiers: ds.split('.') }], name, { browse });
+      else throw new CommandError('Invalid name', 'Patterns with * and % select members of a library; this file is not a member');
+      return;
+    }
+    const target = await this.locate(name, near);
+    if ((await stat(target.path).catch(() => undefined))?.isDirectory()) await this.showFolder(target.path, browse ? 'B' : 'E');
+    else await this.edit(target, { browse });
+  }
+
+  /**
+   * ISPEXEC DISPLAY: shows the panel on the active screen until the user presses Enter without
+   * a message, or END. Keys that were typed before it was drawn are not for it.
+   */
+  private display(run: PanelRun, popup: PopupPlace | undefined): Promise<DialogResult> {
+    return new Promise((resolve) => {
+      const owner = this.active;
+      const panel: PanelScreen = new PanelScreen(run, this, {
+        pad: () => this.settings.pad, ...(popup ? { popup } : {}),
+        below: () => { const own = this.ownerOf(panel).stack; return own[own.indexOf(panel) - 1]; },
+        done: (result) => end(result),
+      });
+      const wait: Wait = { base: panel, pumping: false, over: () => false, finish: () => end({ rc: 8 }) };
+      const end = (result: DialogResult): void => {
+        if (!this.waits.includes(wait)) return;
+        this.waits = this.waits.filter((w) => w !== wait);
+        for (const l of this.logicals) if (l.stack.includes(panel)) l.stack = l.stack.filter((x) => x !== panel);
+        resolve(result);
+        if (!this.exited) this.options.onChange();
+      };
+      this.waits.push(wait);
+      owner.stack.push(panel);
+      this.queue = [];
+      this.unseen = true;
+      this.options.onChange();
     });
   }
 
@@ -1133,13 +1299,13 @@ export class App implements AppPort, Navigator {
     });
   }
 
-  /** Fails when a panel edits this file, or a file in this folder. */
-  private async inUse(path: string, except?: EditScreen): Promise<void> {
+  /** Fails when a panel edits this file, or a file in this folder; with `readOnlyToo` also when it only shows it. */
+  private async inUse(path: string, except?: EditScreen, readOnlyToo = false): Promise<void> {
     const real = (p: string): Promise<string> => realpath(p).catch(() => p);
     for (const s of this.allScreens) {
-      if (!(s instanceof EditScreen) || s === except || !s.target.path || s.session.readOnly) continue;
+      if (!(s instanceof EditScreen) || s === except || !s.target.path || (s.session.readOnly && !readOnlyToo)) continue;
       const inside = (await real(s.target.path)).startsWith((await real(path)) + sep);
-      if (inside || (await sameFile(s.target.path, path))) throw new CommandError('File in use', `${s.target.path} is being edited`);
+      if (inside || (await sameFile(s.target.path, path))) throw new CommandError('File in use', `${s.target.path} is being ${s.session.readOnly ? 'shown' : 'edited'}`);
     }
   }
 

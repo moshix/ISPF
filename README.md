@@ -1,6 +1,6 @@
 # ISPF Editor
 
-Version 0.6
+Version 0.7
 
 An editor for ordinary files on macOS, Linux and Windows that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It runs in a window or in a terminal. It needs no mainframe and no 3270 emulator.
 
@@ -14,8 +14,8 @@ Download the file for your system, or [build it](#build-it-yourself).
 
 | System | File in `bin/` | How to install |
 |---|---|---|
-| macOS, Apple silicon | `ispf-editor-0.6.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
-| macOS, Intel | `ispf-editor-0.6.0-mac-x64.dmg` | The same |
+| macOS, Apple silicon | `ispf-editor-0.7.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
+| macOS, Intel | `ispf-editor-0.7.0-mac-x64.dmg` | The same |
 | Linux, amd64 | `.deb`, `.AppImage` or `.tar.gz` | `sudo apt install ./<file>.deb`, or make the AppImage executable and start it |
 
 There are no Windows packages at the moment.
@@ -30,8 +30,8 @@ One file named `ispf`, which needs no Node.js on the computer. Download the arch
 
 | System | File |
 |---|---|
-| macOS, Apple silicon | `ispf-0.6.0-mac-arm64.tar.gz` |
-| Linux, amd64 | `ispf-0.6.0-linux-amd64.tar.gz` |
+| macOS, Apple silicon | `ispf-0.7.0-mac-arm64.tar.gz` |
+| Linux, amd64 | `ispf-0.7.0-linux-amd64.tar.gz` |
 
 If macOS refuses to start the downloaded file, run `xattr -d com.apple.quarantine ispf` once.
 
@@ -119,9 +119,12 @@ Type in the data area. Commands go on the command line or over the line numbers,
 | `D` `D3` `DD` | Delete one line, three lines, or a block between two `DD` |
 | `R` `RR` | Repeat |
 | `C` `M` with `A`, `B` or `O` | Copy or move to after, before, or over a line. `CC` and `MM` mark blocks |
+| `AK` `BK` `OK` `OOK` | More places for one copy or move. The final `A`, `B` or `O` comes after all of them |
 | `X` `XX`, then `F` `L` `S` | Hide lines, then show some of them again |
 | `(` `)` `<` `>` | Shift text left and right |
 | `UC` `LC` `TF` `TS` | Upper case, lower case, reflow a paragraph, split a line |
+| `TE` `TE5` | Text entry: type freely in an open area, and Enter flows the text into lines |
+| `HX` `HX5` `HXX` | Show lines in hexadecimal; `HX` again ends it. Typing over a digit changes the character |
 | `P` `P5` `PP` | Pick a line, five lines, or a block between two `PP`, for the commands below. Their line numbers are marked. `RESET` ends it |
 | `COLS` `BOUNDS` `TABS` `MASK` | Show a special line |
 | `.ABC` | Give the line a label |
@@ -138,6 +141,11 @@ Type in the data area. Commands go on the command line or over the line numbers,
 | `LOCATE 120` | Go to a line or label |
 | `SORT 1 8` | Sort by columns |
 | `CUT` `PASTE` `COPY` `CREATE` `REPLACE` | Work with the clipboard and other files |
+| `EDIT name` `VIEW name` `BROWSE name` | Open another file or member from the editor; F3 comes back. Without a name: the entry panel |
+| `MOVE name` | Like `COPY`, and the other file is deleted when this one is saved with all of its lines unchanged |
+| `COMPARE name` `COMPARE *` | Show the differences to another file, or to the version last saved |
+| `HIDE X` | Remove the rows "n LINE(S) NOT DISPLAYED"; `RESET HIDE` brings them back |
+| `NUMBER ON` `RENUM` `UNNUMBER` `AUTONUM ON` | Sequence numbers, see below |
 | `FIND abc ALL PICKED` | Only in the picked lines. `PICKED` also works with `CHANGE`, `EXCLUDE`, `DELETE` and `FLIP` |
 | `RESET PICKED` | End only the selection of picked lines |
 | `UNDO` `REDO` | Take back a step, or do it again |
@@ -149,6 +157,14 @@ Type in the data area. Commands go on the command line or over the line numbers,
 Picking lines with `P` changes nothing in the file. All `P` and `PP` entered with one Enter are picked together, also with gaps between them; the next ones replace them. Lines that you add inside a picked block are picked too, but nothing between lines that you picked separately, and no line that UNDO brings back. `CUT`, `CREATE`, `REPLACE` and `SORT` use the picked lines when you give no labels and no `C` or `M` marks. `SORT` needs picked lines without gaps. With `BOUNDS` set, `SORT` refuses to sort picked lines together with others, because it would mix their text. Other commands work on the whole file unless you add `PICKED`. A macro uses the picked lines only with `PICKED`, and a plain `RESET` in a macro leaves your selection alone. A file or clipboard that is really called PICKED goes in quotes: `CREATE 'PICKED'`. `CUT`, `CREATE` and `REPLACE` refuse to write when no line is left, for example `CUT X` without hidden lines.
 
 FIND ignores upper and lower case unless you add `CAPS`, which is the same as `C'Abc'`. `NOCAPS` ignores case for every type of string. Both also work with `CHANGE`, `EXCLUDE` and `SEEK`. `FUZZY` finds text that is similar: with missing, extra, wrong or swapped letters, and in other styles, so `customer_name` also finds `customerName`, `CUSTOMER-NAME` and `customer nmae`. Strings of 1 or 2 letters must be right, 3 to 6 letters may have one mistake, 7 to 11 two, and longer strings three. In strings of 3 or 4 letters the first letter must be right. The message shows what was found. `FUZZY` works with `FIND`, `SEEK` and `EXCLUDE`; `CHANGE` refuses it, because it could replace text that you did not mean. Put the words `CAPS`, `NOCAPS` and `FUZZY` in quotes to search for them.
+
+`TE` opens the rest of the window below the line as an open area without line numbers; `TE5` opens five rows. Type as on a typewriter: the text wraps at the edge, and Enter flows it into lines between the bounds, like `TF`. Moving the cursor to a lower row starts a new line there, and an empty row starts a new paragraph. F7 and F8 scroll the area. Any other command, also F3 and RESET, first puts the text into the file, and `UNDO` removes it in one step.
+
+`AK`, `BK` and `OK` (`OOK` for a block) mark further places for one `C`, `CC`, `M` or `MM`. The final `A`, `B` or `O` must come after all of them, and a move takes the lines away once. So `C` on a line, `AK` at line 10 and `A` at line 50 copy the line to both places.
+
+`COMPARE name` compares the file with another file or member, and `COMPARE *` with the version last saved. Lines that are only in your file get the labels `.OAAAA`, `.OAAAB`, … and turn blue. Lines that are only in the other file appear as information lines: `==CHG>` for the old text of a changed line, and `==MDL>` for a line that is gone. Information lines are never saved. `MD` makes one a real line, `RESET` removes them, and `RESET LABEL` removes the labels. `COMPARE name X 3` also hides everything except the differences and 3 lines around them.
+
+`NUMBER ON` puts sequence numbers in the lines: `STD` in the last 8 columns of files with fixed-length records, and in the first 8 columns of all others, `COBOL` in columns 1 to 6. In number mode, new lines get numbers when you press Enter. `RENUM` numbers all lines again from 100 by 100, `UNNUMBER` removes the numbers, and `AUTONUM ON` renumbers when you save. A command that would overwrite text in these columns changes nothing and names the line. Number mode is off unless you turn it on.
 
 FIND and CHANGE also take pictures (`P'###'`), exact case (`C'Abc'`), hexadecimal (`X'0D'`), regular expressions (`R'a+b'`), column ranges and labels. The tutorial, option `T`, has the details. Type the number or the name of a topic; Enter goes on to the next page, and `FIND` searches the topic.
 
@@ -285,7 +301,93 @@ address ISREDIT
 say word 'is on' lines + 0 'lines'
 ```
 
-The `macros` folder has examples. Macros can do everything that you can do on this computer, so run only ones you trust.
+### Example: a JOB card in front of the first line
+
+This macro inserts a JOB card as lines 1 and 2 of the file. It is `rexx_macros/jobcard.rexx` in this project; copy it into a macro folder:
+
+```rexx
+/* REXX - JOBCARD: puts a JOB card in front of the first line   */
+/* Use: JOBCARD [jobname [class]]                               */
+address ISREDIT
+'MACRO (JOBNAME CLASS)'
+if jobname = '' then do                  /* the member name, or JOB1 */
+  '(MEM) = MEMBER'
+  jobname = word(mem 'JOB1', 1)
+end
+jobname = left(translate(jobname), 8)    /* upper case, at most 8 */
+if class = '' then class = 'A'
+class = translate(class)
+
+'(LAST) = LINENUM .ZLAST'                /* 0 in an empty file */
+if last > 0 then do
+  '(FIRST) = LINE 1'
+  if word(first, 2) = 'JOB' then do      /* there is one already */
+    zedsmsg = 'JOB card exists'
+    zedlmsg = 'Line 1 is already a JOB card:' strip(first)
+    address ISPEXEC 'SETMSG MSG(ISRZ001)'
+    exit 4
+  end
+end
+
+card1 = '//'jobname 'JOB (ACCT),'''translate(userid())''',CLASS='class','
+card2 = '//             MSGCLASS=X,NOTIFY=&SYSUID'
+'LINE_AFTER 0 = (CARD2)'                 /* line 0 is above line 1 */
+'LINE_AFTER 0 = (CARD1)'
+'CURSOR = 1 1'
+exit 0
+```
+
+Open a JCL file and enter on the command line:
+
+```
+JOBCARD PAYROLL
+```
+
+The file then starts with:
+
+```
+000001 //PAYROLL  JOB (ACCT),'USER01',CLASS=A,
+000002 //             MSGCLASS=X,NOTIFY=&SYSUID
+000003 //STEP1    EXEC PGM=IEFBR14
+```
+
+`JOBCARD PAYROLL B` sets `CLASS=B`. Without a job name, a member such as `P53.WORK.JCL(PAYROLL)` gives its own name, and any other file gets `JOB1`. The programmer name is your user ID. If line 1 is already a JOB card, the macro changes nothing and says `JOB card exists`. `UNDO` takes the two lines back in one step.
+
+The `rexx_macros` folder of this project has examples: `count.rexx`, `box.rexx`, `jobcard.rexx` and `hello.rexx` with its panel. Copy them into a macro folder to use them. Macros can do everything that you can do on this computer, so run only ones you trust.
+
+### Panels in macros
+
+A macro can show its own panel with `ISPEXEC DISPLAY PANEL(name)`. Panels are files in a panel folder (option 0.7, PANEL FOLDERS; the default is `panels` in the ISPF home folder), written as in ISPF with `)ATTR`, `)BODY`, `)INIT`, `)PROC` and `)END`. Messages for `MSG(id)` and `SETMSG` are in the `msgs` folder of a panel folder. The fields are REXX variables in both directions. `DISPLAY` returns 0 after Enter and 8 after F3. `ADDPOP` and `REMPOP` show a panel as a pop-up window.
+
+This example is in `rexx_macros`: the panel `rexx_macros/panels/HELLO`
+
+```
+)BODY
+%--------------------------------  HELLO  --------------------------------
+%COMMAND ===>_ZCMD
++
++Your name ===>_NAME                +
++
++Enter a name and press Enter. F3 ends.
+)PROC
+  VER (&NAME,NB)
+)END
+```
+
+and the macro `rexx_macros/hello.rexx`:
+
+```rexx
+/* REXX - HELLO: shows the panel HELLO until F3 */
+address ISPEXEC
+do forever
+  'DISPLAY PANEL(HELLO)'
+  if rc = 8 then leave              /* F3 or END */
+  say 'Hello' name
+end
+exit 0
+```
+
+Put the macro in a macro folder and the panel in a panel folder, then enter `HELLO`. Without a name the panel says `ENTER REQUIRED FIELD`. A panel that is wider or longer than the window scrolls with F7, F8, F10 and F11. Escape stops the macro. Not available yet: table displays (`)MODEL`, `TBDISPL`), `)AREA`, `)HELP` and the `ISPEXEC EDIT`, `VIEW` and `BROWSE` services.
 
 ### Use a different REXX
 
@@ -319,13 +421,18 @@ To see the mechanism work, enter the path of the sample engine itself. It runs o
 - In the editor, typing inserts text instead of replacing it; on the panels it replaces, as on z/OS. `PROFILE INSERT OFF` changes this for a file type, option 0.1 for all others, and the Insert key for the moment.
 - Enter runs the commands on the screen, as in ISPF. Option 0.1 can make it start a new line instead.
 - CAPS, NUMBER and STATS are off at first, because they would change ordinary source files. RECOVERY is on.
+- `NUMBER`, `RENUM` and `AUTONUM` refuse to write numbers over text, instead of overwriting it.
+- `MOVE` deletes the other file only when this one is saved with all of its lines unchanged, so `UNDO` and `CANCEL` never lose it.
+- `HX` and `HEX` show the code of each character, not its UTF-8 bytes.
+- In `TE` the area grows while you type, and F7 and F8 scroll it.
+- `VIEW` opens a file read-only, like `BROWSE`.
 - A `;` inside quotes is text and does not separate commands.
 - `END`, `RETURN`, `=X` and `CANCEL` ask before they leave a changed file. For the ISPF behavior, with AUTOSAVE, set CONFIRM LEAVE to NO in option 0.1. Macros are never asked.
 - Files are UTF-8. Chinese, Japanese, Korean and emoji take two columns. A file that is not valid UTF-8 opens as Latin-1 and keeps its bytes. A tab shows as `»`.
 
 ## Not in this release
 
-The line commands TE, HX, AK, BK and OK, COMPARE, HIDE, MOVE, line renumbering, SUBMIT, nested EDIT, and ISPEXEC panels in macros.
+SUBMIT, table displays in panels (`TBDISPL`), and the macro command `TENTER`.
 
 ## Build it yourself
 

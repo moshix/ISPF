@@ -24,6 +24,8 @@ export interface Settings {
   /** Path of the engine's library; for Regina, empty searches the usual places. */
   rexxPath: string;
   macroFolders: string[];
+  /** Folders with panel definitions for ISPEXEC DISPLAY; the msgs folder in each one has the messages. */
+  panelFolders: string[];
   /** Model for the AI command; empty uses the default one. */
   aiModel: string;
   /** Last values typed on the entry panels. */
@@ -69,7 +71,7 @@ export class StateStore {
     const defaults: Settings = {
       screen: 'ADAPT', theme: 'CLASSIC', pfKeys: 24, keys: {}, enterMode: 'ispf', insertMode: true, confirmLeave: true, pad: ' ', delimiter: ';',
       libraryRoot: join(homedir(), 'ispf-data'), extensions: {}, rexxEngine: 'regina', rexxPath: '',
-      macroFolders: [join(folder, 'macros')], aiModel: '', fields: {},
+      macroFolders: [join(folder, 'macros')], panelFolders: [join(folder, 'panels')], aiModel: '', fields: {},
     };
     this.settings = { ...defaults, ...this.read<Partial<Settings>>('settings.json', {}) };
     this.known = structuredClone(this.settings);

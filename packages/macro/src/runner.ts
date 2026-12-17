@@ -2,11 +2,13 @@ import { readFile, readdir } from 'node:fs/promises';
 import { join, parse } from 'node:path';
 import { CommandError, type EditSession, type Message } from '@ispf/core';
 import type { MacroHost, RexxEngine } from './engine.ts';
-import { MacroAbort, MacroContext, type VariablePools } from './isredit.ts';
+import { MacroAbort, MacroContext, type DialogHost, type VariablePools } from './isredit.ts';
 
 export interface MacroTerminal {
   say(text: string): void;
   pull(): Promise<string>;
+  /** Panels of ISPEXEC DISPLAY; without it the service is not available. */
+  readonly dialog?: DialogHost;
 }
 const EXTENSIONS = ['', '.rexx', '.rex', '.rx', '.exec', '.cmd'];
 const MAX_LEVEL = 255;
@@ -79,7 +81,7 @@ export class MacroRunner {
     const level = ++this.level;
     s.macroLevel = level;
     s.message = undefined;
-    const context = new MacroContext(s, level, args, `${name} ${args}`.trim(), this.pools);
+    const context = new MacroContext(s, level, args, `${name} ${args}`.trim(), this.pools, this.terminal.dialog);
     const trace = traceFilter(source, (t) => this.terminal.say(t));
     const host: MacroHost = {
       execute: async (c) => {
