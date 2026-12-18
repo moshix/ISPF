@@ -63,6 +63,7 @@ export const TOPICS: readonly TutorialTopic[] = [
           ['0.1 TERMINAL', 'Screen size, PF keys, command delimiter and Enter key'],
           ['0.3 PF KEYS', 'Commands of the function keys. [[KEYS]] also opens it.'],
           ['0.4 DISPLAY', 'Color theme. The command [[THEME name]] also sets it.'],
+          ['0.6 SUBMIT', 'Where [[SUBMIT]] sends jobs: see the topic [[SUBMIT]]'],
           ['0.7 ENVIRON', 'Library folder, macro folders and REXX'],
           ['0.8 AI', 'OpenAI API key and model for the [[AI]] command'],
         ],
@@ -99,7 +100,7 @@ export const TOPICS: readonly TutorialTopic[] = [
     parts: [
       { heading: 'In front of a name' },
       { text: 'Type a letter in front of a name and press [[Enter]]:' },
-      { terms: [['S', 'Edit, or browse in a list that was opened with option 1'], ['E', 'Edit'], ['B or V', 'Browse'], ['R', 'Rename'], ['D', 'Delete']] },
+      { terms: [['S', 'Edit, or browse in a list that was opened with option 1'], ['E', 'Edit'], ['B or V', 'Browse'], ['R', 'Rename'], ['D', 'Delete'], ['J', 'Submit the file as a job: see the topic [[SUBMIT]]']] },
       { heading: 'On the command line' },
       {
         terms: [
@@ -241,7 +242,7 @@ export const TOPICS: readonly TutorialTopic[] = [
       { heading: 'Display' },
       {
         terms: [
-          ['HI JCL', 'Colors: [[JCL]] [[REXX]] [[COBOL]] [[PLI]] [[C]] [[GO]] [[JS]] (Node.js) [[HTML]] [[BASH]]. [[HI]] is short for [[HILITE]].'],
+          ['HI JCL', 'Colors: [[JCL]] [[REXX]] [[COBOL]] [[PLI]] [[C]] [[GO]] [[JS]] (Node.js) [[HTML]] [[BASH]] [[DIFF]]. [[HI]] is short for [[HILITE]].'],
           ['HI AUTO', 'Colors by file type. [[HI OFF]] turns them off.'],
           ['SHOWBLOCKS', 'Lines from the start to the end of each routine, DO, SELECT and IF THEN ELSE. Again turns them off.'],
           ['COLS', 'Shows the column numbers. Again turns them off.'],
@@ -263,6 +264,7 @@ export const TOPICS: readonly TutorialTopic[] = [
       {
         terms: [
           ['AI', 'Questions to the AI: see the topic [[AI]]'],
+          ['SUBMIT', 'Sends the JCL to a host: see the topic [[SUBMIT]]'],
           ['DEFINE', 'Gives a command another name, or turns it off'],
           ['BUILTIN', 'Runs the command after it, not a macro with its name'],
           [';', 'Separates commands on one line'],
@@ -383,11 +385,35 @@ export const TOPICS: readonly TutorialTopic[] = [
         terms: [
           ['1  LIBRARY', 'Rename or delete one file'],
           ['3  MOVE/COPY', 'Move or copy a file'],
-          ['4  DSLIST', 'List a folder'],
+          ['4  DSLIST', 'List a folder. A pattern at the end, such as [[/Users/me/*.bash]], lists only the matching names; % or ? is one character. With no match, EDIT opens it as a new file.'],
+          ['12 SUPERCOMPARE', 'Compare two files or two folders: a listing or a patch file'],
           ['14 SEARCH-FOR', 'Find text in many files: see the topic [[SEARCH]]'],
         ],
       },
       { text: 'From any panel, [[=3.4]] goes to one of them at once.' },
+      { heading: 'SUPERCOMPARE (option 3.12)' },
+      { text: 'Compares NEW with OLD: two files, two members such as [[P53.WORK.JCL(TEST)]], or two folders with all the folders in them. A file and a folder mean the file of that name in the folder.' },
+      {
+        terms: [
+          ['OUTPUT L', 'A listing: a summary, then each difference with its @@ line. Inserted lines are turquoise, deleted ones red.'],
+          ['OUTPUT P', 'Writes a patch file that turns OLD into NEW exactly, byte for byte. An existing file is replaced only after [[YES]]; one in NEW or OLD only if it is a patch.'],
+          ['PATCH FILE', 'Blank means the name of NEW with [[.patch]], in the current folder'],
+          ['CONTEXT LINES', 'Equal lines around each difference, 0 to 99. Usual: 3.'],
+          ['IGNORE CASE', '[[Y]] takes lines that differ only in case for equal. Only for the listing.'],
+          ['IGNORE BLANKS', '[[Y]] takes lines that differ only in the number of blanks for equal, as [[diff -b]]. Only for the listing.'],
+          ['EXCLUDE', 'Names of files and folders that are left out of folders, such as [[.git node_modules *.log]]'],
+          ['EDIT  BROWSE', 'In the listing: open the file of the line with the cursor, at that line. On the command line, the top line counts.'],
+          ['Esc', 'Stops a long compare'],
+        ],
+      },
+      { heading: 'Applying a patch' },
+      {
+        terms: [
+          ['patch -p1 < file', 'For folders: run it in a copy of OLD. [[git apply file]] does the same.'],
+          ['patch old < file', 'For two files: names the file to change. Or [[git apply file]] in its folder. Both change OLD, whatever NEW is called.'],
+        ],
+      },
+      { warning: 'Binary files are only named in a patch. Links are not followed and are left out. New or removed empty files need git apply or GNU patch.' },
     ],
   },
   {
@@ -542,6 +568,33 @@ export const TOPICS: readonly TutorialTopic[] = [
       { warning: 'With [[D]] the changes are lost.' },
       { heading: 'Without this question' },
       { text: 'Option 0.1, CONFIRM LEAVE, turns this question off.' },
+    ],
+  },
+  {
+    id: 'SUBMIT', name: 'SUBMIT', title: 'Submitting jobs',
+    parts: [
+      { text: '[[SUBMIT]] (or [[SUB]]) in the editor sends the JCL to z/OS or to MVS 3.8 under Hercules. It sends the lines as they are now, also unsaved changes.' },
+      {
+        terms: [
+          ['SUBMIT', 'Sends all data lines'],
+          ['SUB .A .B', 'Sends the lines from label .A to label .B'],
+          [`SUB ${PICK.operand}`, `Sends the picked lines. With lines picked by [[${PICK.line}]] or [[${PICK.block}]], SUBMIT alone sends them too.`],
+        ],
+      },
+      { text: 'The first line must be a JOB statement. Lines longer than 80 columns, tabs and characters that are not ASCII are refused with their line number; nothing is sent then.' },
+      { heading: 'Setting it up: option 0.6' },
+      {
+        terms: [
+          ['0.6.1 FTP', 'z/OS: SYSTEM [[ZOS]], HOST, PORT 21, USER ID. SECURITY [[TLS]] or [[IMPLICIT]] encrypts; ACCEPT UNTRUSTED [[Y]] turns off all certificate checks, so anyone between you and the host can read the password.'],
+          ['WAIT', 'z/OS: [[Y]] waits up to MAX WAIT seconds for the job, saves its output in OUTPUT FOLDER and shows it in browse'],
+          ['MVS 3.8', 'SYSTEM [[MVS]], PORT 2121 for FTPD and READER DD, the DD of its internal reader. MVS 3.8 FTPD tells no job number and returns no output.'],
+          ['0.6.2 READER', 'A Hercules socket card reader: HOST, PORT 3505. With a PRINTER FILE and WAIT [[Y]] the new output of the job is shown.'],
+          ['METHOD', 'On the 0.6 menu: [[FTP]], [[READER]] or [[NONE]]'],
+        ],
+      },
+      { heading: 'The password' },
+      { text: 'The first FTP SUBMIT of a session asks for the password. It is kept in memory until you leave the editor, and never saved. A refused password is asked again.' },
+      { text: 'Esc stops a SUBMIT that waits for the host.' },
     ],
   },
 ];

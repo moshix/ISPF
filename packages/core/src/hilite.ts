@@ -37,6 +37,7 @@ const EXTENSIONS: Readonly<Record<string, HiliteLanguage>> = {
   sh: 'SH', bash: 'SH', zsh: 'SH', ksh: 'SH', bats: 'SH',
   html: 'HTML', htm: 'HTML', xhtml: 'HTML', shtml: 'HTML',
   c: 'C', h: 'C', cpp: 'C', cc: 'C', cxx: 'C', hpp: 'C', java: 'C', rs: 'C', cs: 'C',
+  diff: 'DIFF', patch: 'DIFF',
 };
 
 const NAMES: Readonly<Record<string, HiliteLanguage>> = {
@@ -44,6 +45,7 @@ const NAMES: Readonly<Record<string, HiliteLanguage>> = {
   PLI: 'PLI', 'PL/I': 'PLI', PL1: 'PLI', 'PL/1': 'PLI', C: 'C', 'C++': 'C', CPP: 'C', GO: 'GO', GOLANG: 'GO',
   JS: 'JS', JAVASCRIPT: 'JS', NODE: 'JS', NODEJS: 'JS', 'NODE.JS': 'JS', TS: 'JS', TYPESCRIPT: 'JS',
   HTML: 'HTML', HTM: 'HTML', BASH: 'SH', SH: 'SH', SHELL: 'SH', ZSH: 'SH', KSH: 'SH',
+  DIFF: 'DIFF', PATCH: 'DIFF',
 };
 
 /** The language that a HILITE operand names, in any of its usual spellings. */
@@ -96,6 +98,7 @@ export function detectLanguage(type: string, lines: readonly EditLine[]): Hilite
   if (/^package\s+\w+\s*$/.test(first)) return 'GO';
   if (/\bPROC(EDURE)?\b.*\bOPTIONS\s*\(\s*MAIN\b/i.test(first)) return 'PLI';
   if (/^\/\/[A-Z@#$][A-Z0-9@#$]*\s+(JOB|PROC|EXEC|DD)\b/.test(first)) return 'JCL';
+  if (/^diff (--git|-\w+) /.test(first)) return 'DIFF';
   return 'DEFAULT';
 }
 
@@ -149,6 +152,7 @@ export function codeText(text: string, lang: HiliteLanguage): string {
 /** Finds the colors and tokens of one line, and returns the state in which the line ends. */
 export function tokenizeLine(line: string, depthIn: number, lang: HiliteLanguage, spans: ColorSpan[], visit?: Visit): number {
   const add = (start: number, end: number, fg: Color): void => void spans.push({ start, end, fg });
+  if (lang === 'DIFF') { diffColor(line, add); return 0; }
   const syntax = SYNTAX[lang];
   const text = codeText(line, lang);
   if (lang === 'HTML') return text.length > MAX_LENGTH ? depthIn : tokenizeHtml(text, depthIn, spans, visit);
@@ -451,6 +455,22 @@ function tokenizeShell(text: string, stateIn: number, spans: ColorSpan[], visit?
   }
   // The document starts on the next line, also when a string is still open here.
   return here >= 0 && state === Shell.Command ? Shell.HereDoc + here : state;
+}
+
+/** Header lines of a file in a unified difference, as diff, git and the listing of option 3.12 write them. */
+const DIFF_HEADER = /^(?:--- |\+\+\+ |diff |index |new file mode |deleted file mode |old mode |new mode |similarity index |rename (?:from|to) |Binary files |Only in |New empty file |Empty file )/;
+
+/**
+ * Colors of a unified difference, line by line, from its first characters alone, so that a
+ * line looks the same wherever the screen starts: the header lines of a file yellow, @@ white,
+ * inserted lines turquoise, deleted ones red. Equal lines keep the color of the data, and any
+ * other text, such as a summary, is white.
+ */
+function diffColor(line: string, add: (start: number, end: number, fg: Color) => void): void {
+  if (!line) return;
+  const fg: Color | undefined = DIFF_HEADER.test(line) ? 'yellow' : line.startsWith('@@') ? 'white'
+    : line.startsWith('+') ? 'turquoise' : line.startsWith('-') ? 'red' : line.startsWith('\\') ? 'blue' : line.startsWith(' ') ? undefined : 'white';
+  if (fg) add(0, line.length, fg);
 }
 
 const LOOK_BACK = 5000;

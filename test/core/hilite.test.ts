@@ -10,6 +10,16 @@ function colors(lang: HiliteLanguage, ...lines: string[]): string[][] {
 }
 
 describe('HILITE', () => {
+  it('colors unified differences by their first characters', async () => {
+    expect(colors('DIFF', 'diff -u a/x b/x', '--- a/x\t2026', '+++ b/x', '@@ -1,2 +1,2 @@', ' same', '-old', '+new', '\\ No newline at end of file', 'SUMMARY', '')).toEqual([
+      ['diff -u a/x b/x:yellow'], ['--- a/x\t2026:yellow'], ['+++ b/x:yellow'], ['@@ -1,2 +1,2 @@:white'], [], ['-old:red'], ['+new:turquoise'], ['\\ No newline at end of file:blue'], ['SUMMARY:white'], [],
+    ]);
+    expect(detectLanguage('patch', [])).toBe('DIFF');
+    expect(detectLanguage('txt', open(['diff --git a/x b/x']).store.lines)).toBe('DIFF');
+    const s = open(['x']);
+    await cmd(s, 'hi patch');
+    expect(s.language).toBe('DIFF');
+  });
   it('HI takes every language, also under other names', async () => {
     const s = open(['x']);
     for (const [name, lang] of [['jcl', 'JCL'], ['rexx', 'REXX'], ['c', 'C'], ['go', 'GO'], ['cobol', 'COBOL'], ['pl/i', 'PLI'], ['pli', 'PLI'], ['node.js', 'JS'], ['node', 'JS'], ['js', 'JS'], ['html', 'HTML'], ['bash', 'SH'], ['sh', 'SH']] as const) {

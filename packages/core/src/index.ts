@@ -17,3 +17,4 @@ export * from './diff.ts';
 export * from './compare.ts';
 export * from './numbers.ts';
 export * from './themes.ts';
+export * from './patch.ts';

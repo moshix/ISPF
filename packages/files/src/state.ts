@@ -3,6 +3,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync,
 import { homedir, hostname, platform } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { defaultProfile, type EditProfile } from '@ispf/core';
+import { readSubmit, submitDefaults, type SubmitSettings } from './submit.ts';
 
 export interface Settings {
   /** ADAPT follows the window; otherwise ROWSxCOLS. */
@@ -30,6 +31,8 @@ export interface Settings {
   aiModel: string;
   /** Last values typed on the entry panels. */
   fields: Record<string, string>;
+  /** Option 0.6: how SUBMIT reaches the host. Never a password. */
+  submit: SubmitSettings;
 }
 
 export function stateFolder(): string {
@@ -71,9 +74,11 @@ export class StateStore {
     const defaults: Settings = {
       screen: 'ADAPT', theme: 'CLASSIC', pfKeys: 24, keys: {}, enterMode: 'ispf', insertMode: true, confirmLeave: true, pad: ' ', delimiter: ';',
       libraryRoot: join(homedir(), 'ispf-data'), extensions: {}, rexxEngine: 'regina', rexxPath: '',
-      macroFolders: [join(folder, 'macros')], panelFolders: [join(folder, 'panels')], aiModel: '', fields: {},
+      macroFolders: [join(folder, 'macros')], panelFolders: [join(folder, 'panels')], aiModel: '', fields: {}, submit: submitDefaults(folder),
     };
     this.settings = { ...defaults, ...this.read<Partial<Settings>>('settings.json', {}) };
+    // A file edited by hand can lack parts of it, or have values of the wrong type.
+    this.settings.submit = readSubmit(this.settings.submit, folder);
     this.known = structuredClone(this.settings);
     this.profiles = this.read('profiles.json', {});
   }

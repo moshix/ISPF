@@ -1,6 +1,6 @@
 import { numberSetting } from './numbers.ts';
 
-export type HiliteLanguage = 'AUTO' | 'OFF' | 'DEFAULT' | 'REXX' | 'JCL' | 'COBOL' | 'PLI' | 'C' | 'GO' | 'JS' | 'HTML' | 'SH';
+export type HiliteLanguage = 'AUTO' | 'OFF' | 'DEFAULT' | 'REXX' | 'JCL' | 'COBOL' | 'PLI' | 'C' | 'GO' | 'JS' | 'HTML' | 'SH' | 'DIFF';
 
 /** Edit settings kept per file type. */
 export interface EditProfile {

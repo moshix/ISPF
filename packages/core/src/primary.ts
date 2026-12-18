@@ -90,7 +90,7 @@ const DIRECTIONS = new Set(['NEXT', 'PREV', 'FIRST', 'LAST', 'ALL']);
 const CONTEXTS: Readonly<Record<string, Context>> = {
   CHARS: 'CHARS', CHAR: 'CHARS', PREFIX: 'PREFIX', PRE: 'PREFIX', SUFFIX: 'SUFFIX', SUF: 'SUFFIX', WORD: 'WORD',
 };
-const LATER = new Set(['SUBMIT', 'EDIT', 'VIEW', 'BROWSE', 'MODEL', 'NOTES', 'EDITSET']);
+const LATER = new Set(['EDIT', 'VIEW', 'BROWSE', 'MODEL', 'NOTES', 'EDITSET']);
 /** Commands that the application handles through the host. */
 const APPLICATION = new Set(['RETURN', 'THEME', 'KEYS', 'RECOVER', 'SPLIT', 'SWAP', 'START', 'AI']);
 const IGNORED = new Set(['PACK', 'LEVEL', 'VERSION', 'STATS', 'AUTOLIST', 'NOTE', 'SETUNDO', 'SOURCE', 'LF']);
@@ -623,6 +623,29 @@ const createOrReplace = (mode: 'create' | 'replace'): Handler => async (s, _a, t
   return 0;
 };
 
+/**
+ * SUBMIT, SUBMIT label label, SUBMIT PICKED: the data lines as they are now, also those that
+ * are hidden, and not the saved file. Picked lines stand in for labels, as for CUT and CREATE.
+ * The application checks the JCL and sends it.
+ */
+const submitJob: Handler = async (s, _a, tokens) => {
+  if (!s.host.submit) throw new CommandError('SUBMIT not available', 'This editor has no way to submit jobs');
+  const words = wordsIn(tokens);
+  const labels = labelsIn(tokens);
+  const bad = words.find((w) => w !== PICK.operand);
+  if (bad) throw new CommandError('Invalid operand', `${bad} is not a SUBMIT operand. Use two labels or ${PICK.operand}`);
+  if (words.includes(PICK.operand)) needPicked(s, labels.length > 0);
+  const picked = usesPicked(s, words, labels.length > 0);
+  const [a, b] = picked ? [0, s.store.length - 1] : rangeOf(s, labels);
+  const lines: { text: string; number: number }[] = [];
+  for (let i = a; i <= b; i++) {
+    const l = s.store.at(i);
+    if (l?.kind === 'data' && (!picked || s.picked.has(l.id))) lines.push({ text: l.text, number: s.store.numberAt(i) });
+  }
+  if (!lines.length) throw new CommandError('No lines to submit', picked ? 'The picked lines are gone' : 'There are no data lines to submit');
+  return s.host.submit(lines, s);
+};
+
 const LOCATE_KINDS: Readonly<Record<string, (l: EditLine) => boolean>> = {
   CHG: (l) => l.flag === 'CHG', CHANGE: (l) => l.flag === 'CHG', ERR: (l) => l.flag === 'ERR', ERROR: (l) => l.flag === 'ERR',
   X: (l) => !!l.excluded, EX: (l) => !!l.excluded, EXCLUDED: (l) => !!l.excluded, LAB: (l) => !!l.labels, LABEL: (l) => !!l.labels,
@@ -630,6 +653,7 @@ const LOCATE_KINDS: Readonly<Record<string, (l: EditLine) => boolean>> = {
 };
 
 const HANDLERS: Readonly<Record<string, Handler>> = {
+  SUBMIT: submitJob,
   FIND: (s, _a, t) => runFind(s, parseFind(s, t, 'FIND')),
   SEEK: (s, _a, t) => runFind(s, parseFind(s, t, 'SEEK')),
   CHANGE: (s, _a, t) => { writable(s); return runFind(s, parseFind(s, t, 'CHANGE')); },
@@ -830,7 +854,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const lang = named && hiliteLanguage(named);
     const known = ['ON', 'RESET', 'FIND', 'CURSOR', 'LOGIC', 'IFLOGIC', 'DOLOGIC', 'NOLOGIC', 'PAREN', 'SEARCH', 'DISABLED'];
     const bad = words.find((w) => w !== named && !known.includes(w));
-    if (bad) throw new CommandError('Invalid operand', `${bad} is not known. Languages: JCL REXX COBOL PLI C GO JS HTML BASH, or AUTO, DEFAULT, OFF`);
+    if (bad) throw new CommandError('Invalid operand', `${bad} is not known. Languages: JCL REXX COBOL PLI C GO JS HTML BASH DIFF, or AUTO, DEFAULT, OFF`);
     const later = words.find((w) => ['LOGIC', 'IFLOGIC', 'DOLOGIC', 'PAREN', 'SEARCH'].includes(w));
     if (later) throw new CommandError('Not available yet', `HILITE ${later} is planned for a later release`);
     s.profile.hilite = lang || 'AUTO';

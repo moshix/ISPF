@@ -1,8 +1,25 @@
 # ISPF Editor
 
-Version 0.7
+Version 0.8
 
-An editor for ordinary files on macOS, Linux and Windows that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It runs in a window or in a terminal. It needs no mainframe and no 3270 emulator.
+An editor for ordinary files on macOS and Linux that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It needs no mainframe and no 3270 emulator.
+
+You can use it in two ways:
+
+- **As a GUI application.** ISPF Editor opens in its own window. Start it from its icon, like any other program, or with `ispf --window file`. Cmd + and Cmd − (Ctrl on Linux) change the size of the text.
+- **From the command line.** `ispf file` runs the editor inside the terminal window you are working in, also over ssh, in `screen` or `tmux`, and in a window of any size.
+
+Both are complete programs: nothing else has to be installed. Only REXX macros need [Regina REXX](#rexx-for-macros).
+
+What it has:
+
+- The ISPF editor with its line commands (`I`, `D`, `C`/`M` with `A`/`B`/`O`, `X`, `TE`, `HX`, `TF`, …) and primary commands (`FIND`, `CHANGE`, `EXCLUDE`, `SORT`, `COMPARE`, `UNDO`, `NUMBER`, …), syntax colors for many languages, and block lines that connect the start and end of each block.
+- Several files at once, one above the other, with `SPLIT` and `SWAP`, and `EDIT`, `VIEW` and `BROWSE` inside an edit session.
+- Utilities: file lists with patterns such as `/Users/me/*.bash`, search across many files, and SUPERCOMPARE, which compares two files or folders and writes a patch file for `patch` or `git apply`.
+- `SUBMIT` of JCL to z/OS by FTP, with the job output shown when it is done, or to MVS 3.8 under Hercules by FTP or its card reader.
+- REXX edit macros, which can show their own ISPF panels.
+- Questions to an AI about the lines you pick, with changes that go into the file only when you accept them.
+- Any language that UTF-8 can write, four color themes, and a recovery copy of your changes.
 
 ![The primary option menu](docs/images/menu.png)
 
@@ -14,8 +31,8 @@ Download the file for your system, or [build it](#build-it-yourself).
 
 | System | File in `bin/` | How to install |
 |---|---|---|
-| macOS, Apple silicon | `ispf-editor-0.7.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
-| macOS, Intel | `ispf-editor-0.7.0-mac-x64.dmg` | The same |
+| macOS, Apple silicon | `ispf-editor-0.8.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
+| macOS, Intel | `ispf-editor-0.8.0-mac-x64.dmg` | The same |
 | Linux, amd64 | `.deb`, `.AppImage` or `.tar.gz` | `sudo apt install ./<file>.deb`, or make the AppImage executable and start it |
 
 There are no Windows packages at the moment.
@@ -26,12 +43,12 @@ To update, quit the running editor first (Cmd+Q on macOS). macOS ends a program 
 
 ### Terminal version
 
-One file named `ispf`, which needs no Node.js on the computer. Download the archive for your system from the [releases](../../releases), unpack it with `tar -xzf <file>` and copy `ispf` to a folder in your `PATH`:
+One file named `ispf`, which needs nothing else installed. Download the archive for your system from the [releases](../../releases), unpack it with `tar -xzf <file>` and copy `ispf` to a folder in your `PATH`:
 
 | System | File |
 |---|---|
-| macOS, Apple silicon | `ispf-0.7.0-mac-arm64.tar.gz` |
-| Linux, amd64 | `ispf-0.7.0-linux-amd64.tar.gz` |
+| macOS, Apple silicon | `ispf-0.8.0-mac-arm64.tar.gz` |
+| Linux, amd64 | `ispf-0.8.0-linux-amd64.tar.gz` |
 
 If macOS refuses to start the downloaded file, run `xattr -d com.apple.quarantine ispf` once.
 
@@ -48,7 +65,7 @@ Copy it to a folder in your `PATH`, and the `ispf` command works everywhere:
 sudo cp dist/ispf /usr/local/bin/ispf
 ```
 
-The file is about 120 MB, because it contains Node.js. On the first start it writes two small helper programs to its settings folder.
+The file is about 120 MB, because it contains everything that it needs. On the first start it writes two small helper programs to its settings folder.
 
 ### REXX, for macros
 
@@ -104,6 +121,8 @@ Option `2` shows the entry panel. Fill in the library fields, or type any file o
 ![A member list](docs/images/members.png)
 
 Type a letter in front of a name and press Enter: `S` or `E` edits, `B` browses, `R` renames and `D` deletes.
+
+A folder path may end in a pattern: `/Users/me/*.bash` lists only the files and folders whose names match. `*` stands for any text and `%` or `?` for one character, in any case. This works in option 3.4, in the entry panels, on the command line (`ispf '/Users/me/*.bash'`, in quotes so the shell leaves the `*` alone) and with `EDIT` in the editor. Only the last part of the path can be a pattern. A file whose name really contains `*`, `%` or `?` opens as it is. When no name matches, option 3.4 says so, while `EDIT`, the entry panels and the command line open the path as a new file, so you can still create `100%.txt`.
 
 ### Edit
 
@@ -195,6 +214,7 @@ The editor chooses the language from the file name or the first line. To choose 
 | `HI JS` or `HI NODE` | JavaScript and TypeScript, for Node.js |
 | `HI HTML` | HTML, with JavaScript and CSS inside it |
 | `HI BASH` or `HI SH` | Shell scripts |
+| `HI DIFF` or `HI PATCH` | Unified differences (patch files, the SUPERCOMPARE listing) |
 | `HI AUTO` | Choose by file again |
 | `HI OFF` | No colors |
 
@@ -250,11 +270,50 @@ There are four color themes: `CLASSIC`, `GREEN`, `AMBER` and `LIGHT`. Choose one
 | **Amber** | **Light** |
 | ![Amber theme](docs/images/theme-amber.png) | ![Light theme](docs/images/theme-light.png) |
 
+### SUPERCOMPARE (option 3.12)
+
+`=3.12` compares NEW with OLD: two files, two members such as `P53.WORK.JCL(TEST)`, or two folders with all the folders in them. A file and a folder mean the file of that name in the folder.
+
+| Field | Meaning |
+|---|---|
+| NEW, OLD | The new and the old version |
+| OUTPUT | `L` shows a listing (the default); `P` writes a patch file |
+| PATCH FILE | Where the patch goes. Blank: the name of NEW with `.patch`, in the current folder. An existing file is replaced only after you type `YES`. A file in NEW or OLD is replaced only if it is a patch |
+| CONTEXT LINES | Equal lines around each difference, 0 to 99 (default 3) |
+| IGNORE CASE | `Y` takes lines that differ only in case for equal (listing only) |
+| IGNORE BLANKS | `Y` takes lines that differ only in the number of blanks for equal, as `diff -b` (listing only) |
+| EXCLUDE | Names of files and folders left out of folders, such as `.git node_modules *.log` |
+
+The listing starts with a summary (files compared, changed, added and removed, lines inserted and deleted) followed by the differences in unified form: inserted lines turquoise, deleted lines red, file headers yellow. In the listing, `EDIT` or `BROWSE` opens the file of the line with the cursor, at that line; with the cursor on the command line, the top line counts. Esc stops a long compare.
+
+The patch is a standard unified diff that turns OLD into NEW exactly, byte for byte, also with CRLF line ends, a missing newline at the end, or files that are not UTF-8. To apply it:
+
+- folders: in a copy of OLD, `patch -p1 < file` or `git apply file`
+- two files: `patch oldfile < file`, or `git apply file` in the folder of OLD. The patch names OLD on both sides, so it changes OLD even when NEW has another name; the listing shows both names.
+
+Binary files are named in the patch but not changed by it. Links are not followed and are left out. New or removed empty files are created or deleted only by `git apply` and GNU patch; the `patch` of macOS leaves a removed file empty unless you add `-E`. With 0 context lines, `git apply` needs `--unidiff-zero`. A patch cannot ignore case or blanks, so for `P` both IGNORE fields must be `N`.
+
+A file renamed only in case, or only from one form of accents to the other (NFC and NFD), comes out as removed and added. On the case-insensitive disk of macOS, `git apply` rejects such a patch ("already exists"), and the `patch` of macOS keeps the old spelling.
+
+For file names with a quote, a backslash or a tab, the `patch` of macOS misapplies the patch without an error (it writes `Oops.rej`). Use `git apply` or GNU patch for those.
+
 ### Searching files
 
 Option 3.14 finds text in a folder and the folders in it. You can limit the search to file names (`*.ts, *.js`), leave out files and whole folders (`dist, *.min.js`), leave out lines with another text, and set the days of the last change (`28/June/2026`, `2026/06/28`, or `7D` for 7 days ago) and the size (`500`, `10K`, `1.5M`, `2G`). Separate several names with commas, semicolons or blanks, and put a name with blanks in quotes. Upper and lower case are the same unless EXACT CASE is YES. Without a search string, the matching files are listed. S or E opens a file at the line, B browses it, REFRESH searches again, and Esc stops a search.
 
 Hidden folders, `node_modules`, links to folders, binary files and, unless you set a size, files over 20 MB are not searched. The result says how many were skipped, and also how many could not be read. At most 5000 lines are listed. When nothing is found, F1 shows which filters were active and what was not searched.
+
+### Submitting jobs
+
+`SUBMIT` (or `SUB`) sends the JCL that you are editing to z/OS or to MVS 3.8 under Hercules. It sends the lines as they are now, including changes that are not saved. `SUB .A .B` sends a label range; with lines picked by `P` or `PP`, `SUBMIT` sends only those. The first line must be a `//name JOB` statement. Lines longer than 80 columns, tabs and characters that are not ASCII are refused with their line number, and nothing is sent. In a list of files, `J` submits a file.
+
+Set it up in option 0.6 SUBMIT, then type the method (`FTP`, `READER` or `NONE`) in SUBMIT METHOD:
+
+- **z/OS by FTP (0.6.1):** SYSTEM `ZOS`, HOST, PORT `21`, USER ID. SECURITY `TLS` (AUTH TLS) or `IMPLICIT` (port 990) encrypts the connection; ACCEPT UNTRUSTED `Y` turns off all certificate checks (chain and host name), so anyone between you and the host can read your password; use it only on a network you trust. With WAIT FOR OUTPUT `Y`, the editor waits up to MAX WAIT seconds for the job, saves all its spool files as `<job>.<jobid>.listing` in OUTPUT FOLDER (by default `listings` in the settings folder), shows the listing in browse, and gives RC, ABEND or JCL ERROR in the message. DELETE OUTPUT `Y` removes the job from the spool afterwards. JES INTERFACE LEVEL must match the host.
+- **MVS 3.8 by FTP (0.6.1):** SYSTEM `MVS`, PORT `2121` for FTPD, and READER DD set to the internal reader DD in the FTPD procedure (`AAINTRDR` on MVS/CE). MVS 3.8 FTPD gives no job number and cannot return output.
+- **Hercules card reader (0.6.2):** HOST `localhost` and PORT `3505`, the socket reader of your Hercules configuration. LINE END is `LF` or `CRLF`. With a PRINTER FILE (such as `prt00e.txt`) and WAIT FOR OUTPUT `Y`, the new output of the job is shown when it is printed.
+
+The FTP password is asked the first time you submit in a session. It is kept in memory until you leave the editor and is never saved. A wrong password is asked for again. Esc stops a submit that is waiting for the host.
 
 ### Questions to the AI
 
@@ -432,7 +491,7 @@ To see the mechanism work, enter the path of the sample engine itself. It runs o
 
 ## Not in this release
 
-SUBMIT, table displays in panels (`TBDISPL`), and the macro command `TENTER`.
+Table displays in panels (`TBDISPL`), and the macro command `TENTER`.
 
 ## Build it yourself
 

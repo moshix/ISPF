@@ -339,6 +339,37 @@ describe('application', () => {
     expect(d.text).toContain('FILE IS BEING EDITED');
   });
 
+  it('lists only the names that match a pattern at the end of the folder path', async () => {
+    const list = async (pattern: string): Promise<string> => {
+      const d = new Driver();
+      for (const n of ['a.bash', 'B.BASH', 'c.sh', 'notes.txt']) writeFileSync(join(d.dir, n), n);
+      mkdirSync(join(d.dir, 'x.bash'));
+      await d.enter('=3.4');
+      await d.send(d.key('EraseEof'), pattern.replace('DIR', d.dir));
+      return d.enter();
+    };
+    // Any case, folders too, and .. to go up.
+    const bash = await list('DIR/*.bash');
+    for (const n of ['a.bash', 'B.BASH', 'x.bash', '..', '*.bash']) expect(bash).toContain(n);
+    for (const n of ['c.sh', 'notes.txt']) expect(bash).not.toContain(n);
+    // % stands for one character.
+    const sh = await list('DIR/%.sh');
+    expect(sh).toContain('c.sh');
+    expect(sh).not.toContain('a.bash');
+    expect(await list('DIR/*.cob')).toContain('NO NAMES MATCH');
+    expect(await list('DIR/*/x')).toContain('INVALID PATTERN');
+    // A file whose name really has a * opens as it is.
+    const d = new Driver();
+    writeFileSync(join(d.dir, 'odd*name'), 'odd');
+    await d.app.openFile(join(d.dir, 'odd*name'));
+    expect(d.text).toContain('EDIT');
+    // A new file with a pattern in its name opens empty when no name matches; only 3.4 says NO NAMES MATCH.
+    const e = new Driver();
+    await e.app.openFile(join(e.dir, '100%.txt'));
+    expect(e.text).toContain('EDIT');
+    expect(e.text).not.toContain('NO NAMES MATCH');
+  });
+
   it('runs several list commands from the top, one panel at a time', async () => {
     const d = new Driver();
     for (const n of ['a', 'b']) writeFileSync(join(d.dir, n), n);

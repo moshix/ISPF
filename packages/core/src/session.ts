@@ -48,6 +48,11 @@ export interface EditHost {
    * them; the session then stays open until the answer. Not called for a macro.
    */
   confirmLeave?(session: EditSession): boolean;
+  /**
+   * SUBMIT: sends these lines to the host as a job. Returns 0 when it was submitted; throws
+   * CommandError (return code 12) when SUBMIT is not set up or the job was not sent.
+   */
+  submit?(lines: readonly { readonly text: string; readonly number: number }[], session: EditSession): Promise<number>;
   loadProfile(name: string): EditProfile;
   saveProfile(profile: EditProfile): void;
 }

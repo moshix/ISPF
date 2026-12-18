@@ -2,7 +2,8 @@ import { access, constants, copyFile, mkdir, realpath, rename, rm, stat } from '
 import { userInfo } from 'node:os';
 import { basename, dirname, join, resolve, sep } from 'node:path';
 import { CommandError, MIN_COLS, MIN_ROWS, THEMES, keepEnd, keepStart, themeById, type EditSession, type Color, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
-import { fileTarget, libraryPath, listFolder, memberTarget, parseDataSet, pathTarget, patternMatcher, resolveTarget, sameFile, searchFiles, showTime, TIME_WIDTH, type DataSet, type FileEntry, type LibraryConfig, type SearchHit, type SearchResult, type Settings, type Target } from '@ispf/files';
+import { compareTrees, differs, fileTarget, fingerprint, libraryPath, listFolder, memberTarget, parseDataSet, pathTarget, patternMatcher, patternName, patternRegExp, resolveTarget, sameFile, saveFile, searchFiles, showTime, TIME_WIDTH, type DataSet, type FileEntry, type Fingerprint, type LibraryConfig, type SearchHit, type SearchResult, type Settings, type Target, type TreeCompareOptions, type TreeCompareResult } from '@ispf/files';
+import { LogonError, checkJob, loadFile, submitFtp, submitReader, type FtpSettings, type Job, type JobLine, type SubmitResult } from '@ispf/files';
 import { MacroRunner, createEngine, programEnvironment, type DialogResult, type PanelRun, type PopupPlace } from '@ispf/macro';
 import type { AppOptions, AppPort, FileToOpen, OpenOptions } from './contract.ts';
 import { DEFAULT_MODEL, OPENAI_URL } from './aiclient.ts';
@@ -16,7 +17,9 @@ import { FormScreen, ListScreen, note, type ListColumns, type ListItem, type Nav
 import { CommandScreen } from './commandscreen.ts';
 import { PanelScreen } from './panelscreen.ts';
 import { TutorialScreen } from './tutorialscreen.ts';
+import { passwordPanel, submitMenu, submitOption, type SubmitPanelHost } from './submitpanels.ts';
 import { SEARCH_ROWS, readSearch, rememberSearch, searchMessage, searchValues, type SearchRequest } from './searchpanel.ts';
+import { COMPARE_ROWS, compareSummary, compareValues, listingMessage, looksLikePatch, patchMessage, readCompare, rememberCompare, type CompareRequest } from './comparepanel.ts';
 
 const DEFAULT_KEYS: readonly string[] = ['HELP', 'SPLIT', 'END', 'RETURN', 'RFIND', 'RCHANGE', 'UP', 'DOWN', 'SWAP', 'LEFT', 'RIGHT', 'RETRIEVE'];
 const MAX_OUTPUT = 5_000_000;
@@ -111,6 +114,10 @@ export class App implements AppPort, Navigator {
   /** The user stopped a macro, so REXX's own report of that is not shown. */
   private halted = false;
   private searching: AbortController | undefined;
+  /** A SUBMIT that is talking to the host; Escape stops it. */
+  private submitting: AbortController | undefined;
+  /** The FTP password of this session, for the host, port and user that it was accepted for. Never saved. */
+  private ftpPassword: { readonly key: string; readonly password: string } | undefined;
   private readonly settings: Settings;
   private readonly runner: MacroRunner;
   private readonly services: EditServices;
@@ -150,6 +157,7 @@ export class App implements AppPort, Navigator {
       },
       openAi: (screen, question, check) => this.openAi(screen, question, check),
       nested: (screen, verb, operand) => this.nested(screen, verb, operand),
+      submit: (screen, lines) => this.submitJob(screen, lines),
       arrival: (event) => this.arrived.get(event) ?? 0,
       wasShown: (screen, event) => this.wasShown(screen, event),
     };
@@ -210,8 +218,7 @@ export class App implements AppPort, Navigator {
     this.active.direct = !this.stack.length;
     try {
       const target = options.exact ? fileTarget(resolve(this.options.cwd, name)) : await resolveTarget(name, this.library, this.options.cwd);
-      if ((await stat(target.path).catch(() => undefined))?.isDirectory()) await this.showFolder(target.path, options.browse ? 'B' : 'E');
-      else await this.edit(target, options);
+      if (!(await this.openFolder(target.path, options.browse ? 'B' : 'E'))) await this.edit(target, options);
       const top = this.stack.at(-1);
       const count = top instanceof EditScreen ? top.session.dataLines().length : 0;
       // Recovery data or another problem of the file is more important.
@@ -468,7 +475,7 @@ export class App implements AppPort, Navigator {
   handle(event: InputEvent): void {
     if (this.exited || (this.unseen && event.type !== 'resize')) return;
     // Busy can also mean an ordinary key; Escape must not discard the keys typed before it then.
-    const stoppable = this.runner.running || this.searching || this.prompt;
+    const stoppable = this.runner.running || this.searching || this.prompt || this.submitting;
     if (this.working && stoppable && event.type === 'key' && event.key === 'Escape') {
       this.interrupt();
       return;
@@ -597,6 +604,7 @@ export class App implements AppPort, Navigator {
     // Panels of the macros close; files that their EDIT opened stay, with what was typed in them.
     for (const w of [...this.waits].reverse()) w.finish();
     this.searching?.abort();
+    this.submitting?.abort();
     // End a PULL as well, so that the macro's panel closes.
     const answer = this.prompt;
     if (answer) { this.prompt = undefined; this.stack.pop(); answer(''); }
@@ -752,7 +760,7 @@ export class App implements AppPort, Navigator {
   private async option(path: string): Promise<void> {
     const [first = '', ...more] = path.split('.');
     switch (first) {
-      case '0': this.push(this.settingsMenu()); if (more[0]) this.setting(more[0]); break;
+      case '0': this.push(this.settingsMenu()); if (more[0]) this.setting(more[0], more[1]); break;
       case '1': this.push(this.entryPanel(true)); break;
       case '2': this.push(this.entryPanel(false)); break;
       case '3': this.push(this.utilitiesMenu()); if (more[0]) await this.utility(more[0]); break;
@@ -805,6 +813,7 @@ export class App implements AppPort, Navigator {
         { option: '1', name: 'TERMINAL', text: 'Specify terminal characteristics' },
         { option: '3', name: 'PF KEYS', text: `Specify PF keys (${this.settings.pfKeys} PF keys)` },
         { option: '4', name: 'DISPLAY', text: 'Specify screen colors' },
+        { option: '6', name: 'SUBMIT', text: 'Specify submit options' },
         { option: '7', name: 'ENVIRON', text: 'Specify library folder, macro folders and REXX' },
         { option: '8', name: 'AI', text: 'Specify AI settings' },
       ],
@@ -816,11 +825,12 @@ export class App implements AppPort, Navigator {
     });
   }
 
-  private setting(n: string): void {
+  private setting(n: string, sub?: string): void {
     switch (n) {
       case '1': this.push(this.terminalPanel()); break;
       case '3': this.push(this.keysPanel()); break;
       case '4': this.push(this.displayPanel()); break;
+      case '6': this.push(submitMenu(this.submitHost)); if (sub) submitOption(this.submitHost, sub); break;
       case '7': this.push(this.environPanel()); break;
       case '8': this.push(this.aiSettings()); break;
       default: throw new CommandError('Invalid option', `"${n}" is not an option of this menu`);
@@ -996,6 +1006,84 @@ export class App implements AppPort, Navigator {
     });
   }
 
+  // ------------------------------------------------------------------ submit
+
+  /** What the panels of option 0.6 need. */
+  private get submitHost(): SubmitPanelHost {
+    return { settings: this.settings, cwd: this.options.cwd, form: (spec) => this.form(spec), push: (screen) => this.push(screen), persist: () => this.persist() };
+  }
+
+  /**
+   * SUBMIT in an edit session. The JCL is checked before anything is sent. The first FTP
+   * SUBMIT of a session asks for the password on a panel and goes on from there; a macro
+   * cannot answer that panel, so ISREDIT SUBMIT needs a password that was given before.
+   */
+  private async submitJob(screen: Screen, lines: readonly JobLine[]): Promise<number> {
+    const s = this.settings.submit;
+    if (s.method === 'NONE') throw new CommandError('SUBMIT not set up', 'Choose FTP or CARD READER in option 0.6 SUBMIT (=0.6) first. Nothing was sent.');
+    if (s.method === 'FTP' && (!s.ftp.host || !s.ftp.user)) throw new CommandError('SUBMIT not set up', 'Fill in HOST and USER ID in option 0.6.1 FTP (=0.6.1) first. Nothing was sent.');
+    const job = checkJob(lines);
+    if (s.method === 'READER') return this.runSubmit(screen, job, '');
+    const known = this.ftpPassword?.key === ftpKey(s.ftp) ? this.ftpPassword.password : undefined;
+    if (known !== undefined) return this.runSubmit(screen, job, known);
+    if (screen instanceof EditScreen && screen.session.macroLevel) throw new CommandError('Password needed', 'A macro cannot ask for the FTP password. Enter SUBMIT yourself once in this session.');
+    const panel = passwordPanel(this.submitHost, s.ftp, job.name, async (password) => {
+      // Back to the file first: what the submit says is shown there.
+      if (this.isTop(panel)) this.back();
+      await this.runSubmit(screen, job, password);
+    });
+    this.push(panel);
+    // Keys that were typed ahead must not become the password: a wrong one counts as a failed logon.
+    this.queue = [];
+    this.unseen = true;
+    return 0;
+  }
+
+  /** J in a list of files: submits the file as it is saved. */
+  private async submitFile(item: FileItem): Promise<Message | undefined> {
+    if (item.entry.folder) return note('Invalid selection', 'J submits a file, not a folder', 'error');
+    const file = await loadFile(item.entry.path);
+    const top = this.stack.at(-1);
+    if (top) await this.submitJob(top, file.lines.map((l, i) => ({ text: l.text, number: i + 1 })));
+    return undefined;
+  }
+
+  /** Sends the job, with progress in the message line of `screen`, and shows its output. */
+  private async runSubmit(screen: Screen, job: Job, password: string): Promise<number> {
+    const s = this.settings.submit;
+    const control = new AbortController();
+    this.submitting = control;
+    const progress = (text: string): void => {
+      screen.message = note(text, `${text}. Esc stops the SUBMIT.`);
+      if (!this.exited) this.options.onChange();
+    };
+    let result: SubmitResult;
+    try {
+      result = s.method === 'FTP'
+        ? await submitFtp({ settings: s.ftp, password, job, signal: control.signal, progress, loggedOn: () => { this.ftpPassword = { key: ftpKey(s.ftp), password }; } })
+        : await submitReader({ settings: s.reader, job, signal: control.signal, progress });
+    } catch (e) {
+      if (e instanceof LogonError) this.ftpPassword = undefined;
+      // Nothing that a host or the network says may show the password.
+      if (e instanceof CommandError) throw new CommandError(hide(e.short, password), hide(e.long, password), 12);
+      throw new CommandError('Submit failed', hide(e instanceof Error ? e.message : String(e), password), 12);
+    } finally {
+      this.submitting = undefined;
+    }
+    const message = note(result.short, result.long, result.severity);
+    screen.message = message;
+    if (result.listing) {
+      await this.edit(fileTarget(result.listing), { browse: true });
+      const top = this.stack.at(-1);
+      if (top) top.message = message;
+    } else if (result.output) {
+      const output = EditScreen.text(`${job.name} OUTPUT`, result.output, this.services);
+      output.message = message;
+      this.push(output);
+    }
+    return 0;
+  }
+
   private help(topic: string): void {
     this.push(new TutorialScreen(this, topic));
   }
@@ -1070,8 +1158,7 @@ export class App implements AppPort, Navigator {
         const other = form.get('other');
         if (other) {
           const target = await resolveTarget(other, this.library, this.options.cwd);
-          if ((await stat(target.path).catch(() => undefined))?.isDirectory()) await this.showFolder(target.path, browse ? 'B' : 'E', options);
-          else { await this.edit(target, options); replace(form); }
+          if (!(await this.openFolder(target.path, browse ? 'B' : 'E', options))) { await this.edit(target, options); replace(form); }
           return;
         }
         for (const id of ['project', 'group1', 'type']) if (!form.get(id)) return form.fail(id, `Enter ${id.replace('1', '')}`, 'Fill in PROJECT, GROUP and TYPE, or the path of a file');
@@ -1140,8 +1227,7 @@ export class App implements AppPort, Navigator {
       return;
     }
     const target = await this.locate(name, near);
-    if ((await stat(target.path).catch(() => undefined))?.isDirectory()) await this.showFolder(target.path, browse ? 'B' : 'E');
-    else await this.edit(target, { browse });
+    if (!(await this.openFolder(target.path, browse ? 'B' : 'E'))) await this.edit(target, { browse });
   }
 
   /**
@@ -1212,12 +1298,46 @@ export class App implements AppPort, Navigator {
     this.push(list);
   }
 
-  private async showFolder(path: string, select: 'E' | 'B', options: ListOptions = {}): Promise<void> {
+  /**
+   * Shows the list of a folder, or of the names in a folder that match a pattern such as
+   * /Users/me/*.bash. Returns false when `path` is neither, so the caller opens it as a file.
+   * Only `strict` (option 3.4) fails when no name matches: EDIT opens such a path as a new
+   * file, since names such as 100%.txt are common.
+   */
+  private async openFolder(path: string, select: 'E' | 'B', options: ListOptions = {}, strict = false): Promise<boolean> {
+    if ((await stat(path).catch(() => undefined))?.isDirectory()) {
+      await this.showFolder(path, select, options);
+      return true;
+    }
+    const pattern = basename(path);
+    const folder = dirname(path);
+    // A real file whose name has a * or a ? is opened as it is.
+    if (await stat(path).catch(() => undefined)) return false;
+    const folderThere = (await stat(folder).catch(() => undefined))?.isDirectory() ?? false;
+    if (strict && !folderThere && /[*?]/.test(folder)) throw new CommandError('Invalid pattern', 'Only the last part of the path can have * % or ?, as in /Users/me/*.bash');
+    if (!/[*%?]/.test(pattern)) return false;
+    if (!folderThere) {
+      if (!strict) return false;
+      throw new CommandError('Folder not found', `${folder} is not a folder`);
+    }
+    const re = patternRegExp(pattern);
+    if (!(await listFolder(folder)).some((e) => re.test(patternName(e.name)))) {
+      if (!strict) return false;
+      throw new CommandError('No names match', `No file or folder in ${folder} matches ${pattern}`);
+    }
+    await this.showFolder(folder, select, options, pattern);
+    return true;
+  }
+
+  /** The list of a folder; with `pattern` (* any text, % or ? one character, any case) only the names that match it. */
+  private async showFolder(path: string, select: 'E' | 'B', options: ListOptions = {}, pattern?: string): Promise<void> {
+    const re = pattern === undefined ? undefined : patternRegExp(pattern);
+    const shown = pattern === undefined ? path : join(path, pattern);
     this.push(await ListScreen.open<FileItem>({
-      title: 'DSLIST', subject: (width) => keepEnd(path, width), topic: 'LIST', heading: 'NAME', nameWidth: FILE_NAME, columns: FILES_AND_FOLDERS,
+      title: 'DSLIST', subject: (width) => keepEnd(shown, width), topic: 'LIST', heading: 'NAME', nameWidth: FILE_NAME, columns: FILES_AND_FOLDERS,
       load: async () => [
         ...(dirname(path) === path ? [] : [fileItem({ name: '..', path: dirname(path), folder: true, link: false, size: 0, modified: new Date(0) })]),
-        ...(await listFolder(path)).map(fileItem),
+        ...(await listFolder(path)).filter((e) => !re || re.test(patternName(e.name))).map(fileItem),
       ],
       act: (action, item) => {
         if (item.entry.folder && ['S', 'E', 'B', 'V'].includes(action)) return this.showFolder(item.entry.path, select, options).then(() => undefined);
@@ -1238,6 +1358,7 @@ export class App implements AppPort, Navigator {
       case 'E': case 'B': case 'V': await open(); return undefined;
       case 'D': this.push(this.confirmDelete(item.entry.path)); return undefined;
       case 'R': this.push(this.renamePanel(item.entry.path)); return undefined;
+      case 'J': return this.submitFile(item);
       default: return note('Invalid selection', `"${action}" is not a command of this list`, 'error');
     }
   }
@@ -1253,6 +1374,7 @@ export class App implements AppPort, Navigator {
         { option: '1', name: 'LIBRARY', text: 'Rename or delete a file or member' },
         { option: '3', name: 'MOVE/COPY', text: 'Move or copy a file or member' },
         { option: '4', name: 'DSLIST', text: 'List a folder; edit, browse, rename, delete' },
+        { option: '12', name: 'SUPERCOMPARE', text: 'Compare files or folders; listing or patch' },
         { option: '14', name: 'SEARCH-FOR', text: 'Search files for text' },
       ],
       submit: async (form, command) => {
@@ -1268,6 +1390,7 @@ export class App implements AppPort, Navigator {
       case '1': this.push(this.libraryUtility()); break;
       case '3': this.push(this.copyUtility()); break;
       case '4': this.push(this.listUtility()); break;
+      case '12': this.push(this.compareUtility()); break;
       case '14': this.push(this.searchUtility()); break;
       default: throw new CommandError('Invalid option', `"${n}" is not an option of this menu`);
     }
@@ -1437,7 +1560,7 @@ export class App implements AppPort, Navigator {
       ],
       submit: async (form) => {
         const { path } = pathTarget(form.get('path') || '.', this.options.cwd);
-        await this.showFolder(path, 'E');
+        if (!(await this.openFolder(path, 'E', {}, true))) return form.fail('path', 'Folder not found', `${path} is not a folder. A pattern such as /Users/me/*.bash lists the matching names`);
         this.settings.fields['folder'] = form.get('path');
         this.persist();
       },
@@ -1522,6 +1645,152 @@ export class App implements AppPort, Navigator {
       top.message = note(`Line ${item.line} is gone`, top.message?.long ?? `The file has only ${count} line${count === 1 ? '' : 's'} now`, 'warning');
     }
     return undefined;
+  }
+
+  // ----------------------------------------------------------------- compare
+
+  private compareUtility(): Screen {
+    return this.form({
+      title: 'SUPERCOMPARE UTILITY', topic: 'UTILITIES', focus: 'new', values: compareValues(this.settings.fields), rows: COMPARE_ROWS,
+      submit: async (form) => {
+        const request = readCompare(form);
+        if (!request) return;
+        const sides = await this.compareSides(form);
+        if (!sides) return;
+        const { newPath, oldPath, folders } = sides;
+        let patchPath = '';
+        let inside = '';
+        if (request.patch) {
+          // Relative names are in the current folder.
+          if (!form.get('patch')) form.set('patch', `${basename(newPath)}.patch`);
+          patchPath = pathTarget(form.get('patch'), this.options.cwd).path;
+          if ((await stat(patchPath).catch(() => undefined))?.isDirectory()) return form.fail('patch', 'Is a folder', `${patchPath} is a folder; type the name of the patch file`);
+          for (const [side, path] of [['NEW', newPath], ['OLD', oldPath]] as const) {
+            if (!folders && (await sameFile(patchPath, path))) return form.fail('patch', `Same file as ${side}`, `The patch file must not replace ${side}`);
+            if (folders && (await this.isInside(patchPath, path))) inside ||= side;
+          }
+          // In a folder, PATCH FILE may name a source file by mistake, such as src/main.c: only an old patch is replaced.
+          if (inside && (await stat(patchPath).catch(() => undefined)) && !(await looksLikePatch(patchPath).catch(() => false))) {
+            return form.fail('patch', 'Not a patch file', `${patchPath} is a file in ${inside} and not a patch; type another name for the patch file`);
+          }
+          // The patch is written later, after the compare, and must not replace a file that a panel edits.
+          await this.inUse(patchPath);
+        }
+        const result = await this.runCompare(form, { newPath, oldPath, ...request, ...(patchPath ? { skip: [patchPath] } : {}) });
+        rememberCompare(form, this.settings.fields);
+        this.persist();
+        const { counts } = result;
+        if (!differs(counts) && !counts.unreadable) {
+          form.message = note('No differences', `NEW and OLD are the same${folders ? ` in ${counts.files} files` : ''}${request.patch ? '; no patch was written' : ''}`);
+          return;
+        }
+        if (!request.patch) { this.push(this.compareListing(newPath, oldPath, request, result)); return; }
+        const bytes = Buffer.concat(result.patch);
+        const done = patchMessage(patchPath, basename(oldPath), folders, counts, request.context, inside);
+        const known = await fingerprint(patchPath);
+        if (known) { this.push(this.confirmReplace(patchPath, bytes, known, done)); return; }
+        await this.writePatch(patchPath, bytes, undefined);
+        form.message = done;
+      },
+    });
+  }
+
+  /** NEW and OLD as two files or two folders; a file and a folder mean the file of that name in the folder, as for diff. */
+  private async compareSides(form: FormScreen): Promise<{ newPath: string; oldPath: string; folders: boolean } | undefined> {
+    const paths: Record<'new' | 'old', string> = { new: '', old: '' };
+    for (const id of ['new', 'old'] as const) {
+      try {
+        paths[id] = await this.existing(form.get(id));
+      } catch (e) {
+        if (!(e instanceof CommandError)) throw e;
+        form.fail(id, e.short, e.long);
+        return undefined;
+      }
+    }
+    const kind = async (path: string): Promise<'folder' | 'file' | 'other'> => {
+      const st = await stat(path);
+      return st.isDirectory() ? 'folder' : st.isFile() ? 'file' : 'other';
+    };
+    const kinds = { new: await kind(paths.new), old: await kind(paths.old) };
+    for (const id of ['new', 'old'] as const) if (kinds[id] === 'other') { form.fail(id, 'Not a file', `${paths[id]} is neither a file nor a folder`); return undefined; }
+    if (kinds.new !== kinds.old) {
+      const [folder, file] = kinds.new === 'folder' ? (['new', 'old'] as const) : (['old', 'new'] as const);
+      paths[folder] = join(paths[folder], basename(paths[file]));
+      if (!(await stat(paths[folder]).catch(() => undefined))?.isFile()) { form.fail(folder, 'File not found', `${paths[folder]} is not a file`); return undefined; }
+    }
+    return { newPath: paths.new, oldPath: paths.old, folders: kinds.new === 'folder' && kinds.old === 'folder' };
+  }
+
+  /** True when `path` is in the folder or a folder in it, also through links. */
+  private async isInside(path: string, folder: string): Promise<boolean> {
+    const real = async (p: string): Promise<string> => realpath(p).catch(() => resolve(p));
+    return join(await real(dirname(path)), basename(path)).startsWith((await real(folder)) + sep);
+  }
+
+  /** Compares while `screen` shows the progress. Escape stops it. */
+  private runCompare(screen: Screen, options: Omit<TreeCompareOptions, 'signal' | 'onProgress'>): Promise<TreeCompareResult> {
+    this.searching = new AbortController();
+    let shown = Date.now();
+    return compareTrees({
+      ...options, signal: this.searching.signal,
+      onProgress: (files) => {
+        if (Date.now() - shown < PROGRESS_MS) return;
+        shown = Date.now();
+        screen.message = note(`${files} files compared. Esc stops`);
+        this.options.onChange();
+      },
+    }).finally(() => { this.searching = undefined; screen.message = undefined; });
+  }
+
+  /** The differences in a BROWSE panel, with the summary on top. EDIT and BROWSE open the file of a line. */
+  private compareListing(newPath: string, oldPath: string, request: CompareRequest, result: TreeCompareResult): Screen {
+    const { listing, counts, folders } = result;
+    const head = compareSummary(newPath, oldPath, folders, counts, request, listing.cut);
+    const screen = EditScreen.text(`SUPERCOMPARE ${basename(newPath)}`, [...head, ...listing.lines], this.services, {
+      type: 'DIFF',
+      open: async (index, browse) => {
+        const place = listing.place(index - head.length);
+        if (!place) throw new CommandError('No file on this line', 'Put the cursor on a line of a file, or scroll it to the top, and enter EDIT or BROWSE again');
+        if (!(await stat(place.path).catch(() => undefined))) throw new CommandError('File not found', `${place.path} is gone`);
+        await this.edit(fileTarget(place.path), { line: place.line, browse });
+      },
+    });
+    screen.message = listingMessage(folders, counts);
+    return screen;
+  }
+
+  /** Asks before an existing patch file is replaced. */
+  private confirmReplace(path: string, bytes: Buffer, known: Fingerprint, done: Message): Screen {
+    return this.form({
+      title: 'CONFIRM REPLACE', topic: 'UTILITIES', focus: 'confirm',
+      rows: [
+        ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
+        ' Type YES to replace the patch file, or press F3 to keep it ===> «confirm»',
+        '',
+        ...showPath(path),
+        { plain: ` PATH:    ${path}` },
+        '',
+        ' The file exists. What is in it now is lost when it is replaced.',
+      ],
+      submit: async (form) => {
+        if (form.get('confirm').toUpperCase() !== 'YES') return form.fail('confirm', 'Not replaced', 'Type YES in full to replace the patch file, or press F3 to keep it');
+        await this.inUse(path);
+        await this.writePatch(path, bytes, known);
+        this.back(done);
+      },
+    });
+  }
+
+  /** Writes the patch as the editor saves a file. `known` is the file that the user agreed to replace. */
+  private async writePatch(path: string, bytes: Buffer, known: Fingerprint | undefined): Promise<void> {
+    try {
+      await mkdir(dirname(path), { recursive: true });
+      await saveFile(path, bytes, known);
+    } catch (e) {
+      if (e instanceof CommandError && e.short === 'File changed on disk') throw new CommandError('Patch file changed', `Another program changed ${path} meanwhile; it was not replaced. Compare again.`);
+      if (e instanceof CommandError) throw new CommandError('Patch not written', e.long);
+      throw e;
+    }
   }
 
   // ---------------------------------------------------- commands and macros
@@ -1670,3 +1939,9 @@ function fileItem(entry: FileEntry): FileItem {
   const { name, folder, size, modified } = entry;
   return { name, folder, size, modified, color: folder ? 'turquoise' : 'green', entry };
 }
+
+/** The FTP password belongs to these settings; another host or user needs its own. */
+const ftpKey = (f: FtpSettings): string => `${f.system} ${f.host} ${f.port} ${f.user} ${f.security}`;
+
+/** Takes the password out of a text, in case a host repeats it. */
+const hide = (text: string, password: string): string => (password ? text.split(password).join('********') : text);

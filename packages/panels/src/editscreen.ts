@@ -1,7 +1,7 @@
 import { mkdir, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { CommandError, EditSession, PICK, closeSession, keepEnd, type EditHost, type EditLine, type InputEvent, type LineChange, type Message, type ScreenFrame } from '@ispf/core';
-import { encode, loadFile, sameFile, saveFile, showTime, type Fingerprint, type FoundRecovery, type LoadedFile, type StateStore, type Target } from '@ispf/files';
+import { encode, loadFile, sameFile, saveFile, showTime, type Fingerprint, type FoundRecovery, type JobLine, type LoadedFile, type StateStore, type Target } from '@ispf/files';
 import { countLines, planEdits, planPicked, type AiEdit } from './aiedits.ts';
 import { countOf, differences, partsOf, sameSelection, selectionText, type AiScope, type AiSelection } from './aiselection.ts';
 import { holdsKey } from './aistore.ts';
@@ -29,11 +29,16 @@ export interface EditServices {
   openAi(screen: EditScreen, question: string, check: boolean): Promise<void>;
   /** EDIT, VIEW or BROWSE in an edit session. In a macro it resolves when the user has left the files it opened. */
   nested(screen: EditScreen, verb: 'EDIT' | 'VIEW' | 'BROWSE', operand: string): Promise<number>;
+  /** SUBMIT: sends the lines to the host that option 0.6 names. */
+  submit(screen: EditScreen, lines: readonly JobLine[]): Promise<number>;
   /** When the user made an input, on the clock of performance.now(). */
   arrival(event: InputEvent): number;
   /** True when the window showed this screen at the same place as now when the user made an input. */
   wasShown(screen: EditScreen, event: InputEvent): boolean;
 }
+
+/** Opens the file that belongs to a line of a text panel, for editing or only to look at it. */
+export type Opener = (index: number, browse: boolean) => Promise<void>;
 
 const RECOVERY_DELAY_MS = 1500;
 
@@ -91,6 +96,8 @@ export class EditScreen implements Screen {
   private dropAfterSave: string | undefined;
   /** Where the user wanted to go when END was entered through =x. */
   jump: string | undefined;
+  /** Opens the file of a line of a text panel. */
+  private opener: Opener | undefined;
 
   private constructor(readonly target: Target, private readonly file: LoadedFile, private readonly services: EditServices, browse: boolean, profile?: string) {
     const { settings } = services.state;
@@ -152,11 +159,28 @@ export class EditScreen implements Screen {
     this.session.showLong = true;
   }
 
-  /** A read-only panel with text that does not come from a file. */
-  static text(name: string, lines: readonly string[], services: EditServices): EditScreen {
-    const target: Target = { path: '', name, type: 'OUTPUT' };
+  /**
+   * A read-only panel with text that does not come from a file. The type chooses the profile
+   * and the colors. With `open`, EDIT, VIEW and BROWSE without a name open the file that
+   * belongs to the line of the cursor, or to the top line when the cursor is on the command line.
+   */
+  static text(name: string, lines: readonly string[], services: EditServices, options: { type?: string; open?: Opener } = {}): EditScreen {
+    const target: Target = { path: '', name, type: options.type ?? 'OUTPUT' };
     const file: LoadedFile = { lines: lines.map((text) => ({ text })), format: { encoding: 'utf8', bom: false, eol: '\n', finalEol: true } };
-    return new EditScreen(target, file, services, true);
+    const screen = new EditScreen(target, file, services, true);
+    screen.opener = options.open;
+    return screen;
+  }
+
+  /** The index of the data line with the cursor, or of the first one on the screen. */
+  private cursorLine(): number {
+    const s = this.session;
+    const lines = s.dataLines();
+    const { zone, id } = s.cursor;
+    const at = zone === 'text' || zone === 'lc' ? lines.findIndex((l) => l.id === id) : -1;
+    if (at >= 0) return at;
+    const top = s.store.at(Math.max(0, s.top));
+    return Math.max(0, top ? lines.findIndex((l) => l.id === top.id) : 0);
   }
 
   private host(): EditHost {
@@ -219,6 +243,7 @@ export class EditScreen implements Screen {
         return services.runMacro(s, name, args);
       },
       command: (_s, verb, args) => this.command(verb, args),
+      submit: (lines) => services.submit(this, lines),
       confirmLeave: () => {
         if (!state.settings.confirmLeave) return false;
         services.confirmLeave(this, this.jump);
@@ -338,6 +363,10 @@ export class EditScreen implements Screen {
       return rc;
     }
     if (['THEME', 'KEYS', 'SPLIT', 'SWAP', 'START'].includes(verb)) { await this.services.nav.command(`${verb} ${args}`.trim()); return 0; }
+    if ((verb === 'EDIT' || verb === 'VIEW' || verb === 'BROWSE') && this.opener && !args.trim() && !this.session.macroLevel) {
+      await this.opener(this.cursorLine(), verb !== 'EDIT');
+      return 0;
+    }
     // Recursive editing: the editor of this file waits until the other one is left.
     if (verb === 'EDIT' || verb === 'VIEW' || verb === 'BROWSE') return this.services.nested(this, verb, args);
     if (verb === 'AI') {
