@@ -146,6 +146,7 @@ Type in the data area. Commands go on the command line or over the line numbers,
 | `HX` `HX5` `HXX` | Show lines in hexadecimal; `HX` again ends it. Typing over a digit changes the character |
 | `P` `P5` `PP` | Pick a line, five lines, or a block between two `PP`, for the commands below. Their line numbers are marked. `RESET` ends it |
 | `COLS` `BOUNDS` `TABS` `MASK` | Show a special line |
+| `TAB n` | Tab stops every n columns, 1 to 8 (4 if not set); kept in the profile |
 | `.ABC` | Give the line a label |
 
 **Primary commands**
@@ -487,7 +488,7 @@ To see the mechanism work, enter the path of the sample engine itself. It runs o
 - `VIEW` opens a file read-only, like `BROWSE`.
 - A `;` inside quotes is text and does not separate commands.
 - `END`, `RETURN`, `=X` and `CANCEL` ask before they leave a changed file. For the ISPF behavior, with AUTOSAVE, set CONFIRM LEAVE to NO in option 0.1. Macros are never asked.
-- Files are UTF-8. Chinese, Japanese, Korean and emoji take two columns. A file that is not valid UTF-8 opens as Latin-1 and keeps its bytes. A tab shows as `»`.
+- Files are UTF-8. Chinese, Japanese, Korean and emoji take two columns. A file that is not valid UTF-8 opens as Latin-1 and keeps its bytes. A tab shows as blanks up to the next tab stop, every 4 columns unless `TAB n` sets another size. The tab stays a tab in the file. Column numbers in `BOUNDS`, `FIND` and `CHANGE` count characters, so a tab counts as one.
 
 ## Not in this release
 

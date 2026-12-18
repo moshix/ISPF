@@ -1,4 +1,5 @@
 import { numberSetting } from './numbers.ts';
+import { DEFAULT_TAB_SIZE, MAX_TAB_SIZE } from './width.ts';
 
 export type HiliteLanguage = 'AUTO' | 'OFF' | 'DEFAULT' | 'REXX' | 'JCL' | 'COBOL' | 'PLI' | 'C' | 'GO' | 'JS' | 'HTML' | 'SH' | 'DIFF';
 
@@ -17,6 +18,8 @@ export interface EditProfile {
   hilite: HiliteLanguage;
   /** Lines beside the text connect the start and end of each function or block. */
   showBlocks: boolean;
+  /** Columns between tab stops, 1 to 8, set by TAB n. Not set: 4. */
+  tabSize?: number;
   /** Typing inserts or replaces text. Not set: as in option 0.1. */
   insert?: boolean;
   /** 1-based columns; right 0 means no right bound. */
@@ -48,6 +51,12 @@ export function defaultProfile(name: string): EditProfile {
   };
 }
 
+/** Columns between tab stops for the profile; a value from an older or edited profile file is kept within 1 to MAX_TAB_SIZE. */
+export function profileTabSize(p: EditProfile): number {
+  const size = p.tabSize ?? DEFAULT_TAB_SIZE;
+  return Number.isInteger(size) && size >= 1 && size <= MAX_TAB_SIZE ? size : DEFAULT_TAB_SIZE;
+}
+
 /** `insert` is the insert setting that applies to this session. */
 export function profileLines(p: EditProfile, insert: boolean): string[] {
   const row = (...parts: string[]): string => '....' + parts.join('....');
@@ -57,6 +66,6 @@ export function profileLines(p: EditProfile, insert: boolean): string[] {
     row(`CAPS ${on(p.caps)}`, `HEX ${on(p.hex)}`, `NULLS ${p.nulls ? 'ON STD' : 'OFF'}`, `TABS ${on(p.tabs)}`, 'SETUNDO STG'),
     row(`AUTOSAVE ${p.autosave ? 'ON' : p.autosavePrompt ? 'OFF PROMPT' : 'OFF NOPROMPT'}`, `AUTONUM ${on(p.autonum)}`, 'AUTOLIST OFF', 'STATS OFF'),
     row(`PROFILE ${p.locked ? 'LOCK' : 'UNLOCK'}`, `IMACRO ${p.imacro || 'NONE'}`, 'PACK OFF', 'NOTE ON'),
-    row(`HILITE ${p.hilite}`, `INSERT ${on(insert)}`, `SHOWBLOCKS ${on(p.showBlocks)}`),
+    row(`HILITE ${p.hilite}`, `INSERT ${on(insert)}`, `SHOWBLOCKS ${on(p.showBlocks)}`, `TAB ${profileTabSize(p)}`),
   ].map((l) => l.padEnd(72, '.'));
 }

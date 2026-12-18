@@ -1,4 +1,4 @@
-import { eachGlyph, glyph, isPlain, sliceColumns, type Glyph } from './width.ts';
+import { eachGlyph, expandTabs, glyph, isPlain, sliceColumns, type Glyph } from './width.ts';
 
 /** The only contract between the editor core and the two front ends. */
 export type Color = 'white' | 'blue' | 'green' | 'red' | 'yellow' | 'pink' | 'turquoise';
@@ -89,6 +89,8 @@ export class Grid {
     const chars = this.chars[row];
     const styles = this.styles[row];
     if (!chars || !styles) return;
+    // Tabs reach to the tab stops of the text itself; the data area sends them already expanded.
+    if (text.includes('\t')) text = expandTabs(text);
     if (isPlain(text)) {
       const first = Math.max(0, -col);
       const end = Math.min(text.length, this.cols - col);

@@ -3,8 +3,29 @@
  *
  * Text is indexed in UTF-16 units, as JavaScript strings are. A cluster is what the user
  * takes for one character: a letter with its accents, a flag, or an emoji family. The
- * cursor never stops inside one. Each cluster takes one or two screen columns.
+ * cursor never stops inside one. Each cluster takes one or two screen columns, except a tab,
+ * which reaches to the next tab stop.
  */
+
+export const DEFAULT_TAB_SIZE = 4;
+export const MAX_TAB_SIZE = 8;
+
+/** Columns between tab stops, from 1 to MAX_TAB_SIZE. One setting for the whole editor; see setTabSize. */
+let tabSize = DEFAULT_TAB_SIZE;
+
+/** The columns between tab stops that apply now. */
+export function getTabSize(): number {
+  return tabSize;
+}
+
+/**
+ * Sets the columns between tab stops. An edit session sets its own size before it draws or
+ * takes a key, so two split screens can differ. The maps of lines with tabs are kept per
+ * size (see columnMap), so switching back and forth makes nothing again.
+ */
+export function setTabSize(size: number): void {
+  tabSize = Math.min(MAX_TAB_SIZE, Math.max(1, Math.trunc(size) || 1));
+}
 
 /** Unicode 16 East Asian Width W and F, in hexadecimal. Gaps of unassigned characters are filled. */
 const WIDE_RANGES = `1100-115f 231a-231b 2329-232a 23e9-23ec 23f0 23f3 25fd-25fe 2614-2615 2630-2637 2648-2653 267f 268a-268f
@@ -51,9 +72,12 @@ const ATOM = new Uint8Array(0x10000);
 for (const [from, to] of NARROW_ATOMS) ATOM.fill(1, from, to + 1);
 for (const [from, to] of WIDE_ATOMS) ATOM.fill(2, from, to + 1);
 
-/** Text in which every UTF-16 unit is one cluster of one column: index and column are the same. */
+/**
+ * Text in which every UTF-16 unit is one cluster of one column: index and column are the same.
+ * A tab is one cluster too, but its width depends on where it starts, so it is not plain.
+ */
 const PLAIN = new RegExp(`^[${NARROW_ATOMS.map(([from, to]) => `\\u${from.toString(16).padStart(4, '0')}-\\u${to.toString(16).padStart(4, '0')}`).join('')}]*$`);
-export const isPlain = (text: string): boolean => PLAIN.test(text);
+export const isPlain = (text: string): boolean => PLAIN.test(text) && !text.includes('\t');
 
 const segmenter = new Intl.Segmenter('en', { granularity: 'grapheme' });
 
@@ -118,7 +142,8 @@ function makeGlyph(cluster: string): Glyph {
   const one = (text: string): Glyph => ({ text, width: 1, reach: 1 });
   const first = cluster.codePointAt(0) ?? 0x20;
   const base = String.fromCodePoint(first);
-  if (first === 9) return one('»');
+  // A tab is drawn as blanks; the column map gives it the width up to the next tab stop.
+  if (first === 9) return one(' ');
   // Surrogates and private characters, then everything else without a visible form.
   if (/^[\p{Cs}\p{Co}]/u.test(base)) return one('▯');
   if (/^[\p{C}\p{M}\p{Zl}\p{Zp}]/u.test(base)) return one('.');
@@ -149,11 +174,17 @@ export function eachGlyph(text: string, visit: (shown: Glyph) => void): void {
   eachSpan(text, (start, end) => visit(glyph(text.slice(start, end))));
 }
 
-/** Calls `visit` with each cluster as it is in the text, and its width on the screen. */
-export function eachCluster(text: string, visit: (cluster: string, width: 1 | 2) => void): void {
+/**
+ * Calls `visit` with each cluster as it is in the text, and its width on the screen. A tab
+ * reaches to the next tab stop, counted from the start of the text.
+ */
+export function eachCluster(text: string, visit: (cluster: string, width: number) => void): void {
+  let column = 0;
   eachSpan(text, (start, end) => {
     const cluster = text.slice(start, end);
-    visit(cluster, glyph(cluster).width);
+    const width = cluster === '\t' ? tabSize - (column % tabSize) : glyph(cluster).width;
+    column += width;
+    visit(cluster, width);
   });
 }
 
@@ -191,8 +222,10 @@ class SparseMap implements ColumnMap {
     let column = 0;
     let [nextIndex, units, columns] = [-1, 0, 0];
     eachSpan(text, (start, end) => {
-      const atom = end - start === 1 ? ATOM[text.charCodeAt(start)] : 0;
-      const width = atom || glyph(text.slice(start, end)).width;
+      const code = end - start === 1 ? text.charCodeAt(start) : -1;
+      // A tab reaches to the next tab stop, so its width depends on the column it starts in.
+      // Two tabs in a row after the first stop are equal, so they share an entry like other clusters.
+      const width = code === 9 ? tabSize - (column % tabSize) : (code >= 0 && ATOM[code]) || glyph(text.slice(start, end)).width;
       if (width !== 1 || end - start !== 1) {
         if (start === nextIndex && end - start === units && width === columns) runs[runs.length - 1]!++;
         else runs.push(start, column, end - start, width, 1);
@@ -261,13 +294,15 @@ const memoryOf = (text: string, map: SparseMap): number => 200 + 2 * text.length
 
 export function columnMap(text: string): ColumnMap {
   if (isPlain(text)) return IDENTITY;
-  let map = maps.get(text);
+  // Only the map of a line with tabs depends on the tab size, so only its key holds the size.
+  const key = text.includes('\t') ? `${tabSize}\0${text}` : text;
+  let map = maps.get(key);
   if (!map) {
     map = new SparseMap(text);
-    maps.set(text, map);
-    memory += memoryOf(text, map);
+    maps.set(key, map);
+    memory += memoryOf(key, map);
     for (const [old, its] of maps) {
-      if (memory <= MAX_MEMORY || old === text) break;
+      if (memory <= MAX_MEMORY || old === key) break;
       maps.delete(old);
       memory -= memoryOf(old, its);
     }
@@ -282,31 +317,52 @@ export function textColumns(text: string): number {
 
 /** The index itself when it is between two clusters, otherwise the start of its cluster. */
 export function clusterStart(text: string, index: number): number {
+  // A tab is one unit like any plain character; only its width needs the map.
+  if (PLAIN.test(text)) return index;
   return columnMap(text).cluster(index)[0];
 }
 
 /** The index itself when it is between two clusters, otherwise the end of its cluster. */
 export function clusterEnd(text: string, index: number): number {
+  if (PLAIN.test(text)) return index;
   const [start, end] = columnMap(text).cluster(index);
   return index === start ? index : end;
 }
 
 /**
  * The part of the text in `width` columns from column `from`, filled up with `pad`. A wide
- * character that is cut at either side leaves a blank, so the result is always `width` wide.
+ * character that is cut at either side leaves blanks, so the result is always `width` wide.
+ * Tabs become the blanks they reach over, so the result can be drawn from any column.
  */
 export function sliceColumns(text: string, from: number, width: number, pad = ' '): string {
   if (width <= 0) return '';
   const map = columnMap(text);
   if (map === IDENTITY) return text.slice(from, from + width).padEnd(width, pad);
   const first = map.toIndex(from);
-  // The first column can be the second half of a wide character.
+  // The first column can be inside a wide character or a tab: its columns in view are blanks.
   const cut = map.toColumn(first) < from;
   const start = cut ? map.cluster(first)[1] : first;
+  const lead = cut ? Math.max(0, map.toColumn(start) - from) : 0;
   const end = Math.max(start, Math.min(text.length, map.toIndex(from + width)));
-  const shown = (cut ? ' ' : '') + text.slice(start, end);
-  const used = (cut ? 1 : 0) + Math.max(0, map.toColumn(end) - map.toColumn(start));
+  const shown = ' '.repeat(lead) + expandTabs(text, start, end, map);
+  const used = lead + Math.max(0, map.toColumn(end) - map.toColumn(start));
   return shown + (end < text.length ? ' ' : pad).repeat(Math.max(0, width - used));
+}
+
+/**
+ * The text from `start` to `end` with each tab replaced by the blanks it takes at its place
+ * in the whole text. Without a map the text is measured from its own start.
+ */
+export function expandTabs(text: string, start = 0, end = text.length, map = columnMap(text)): string {
+  const part = text.slice(start, end);
+  if (!part.includes('\t')) return part;
+  let out = '';
+  let from = start;
+  for (let at = text.indexOf('\t', start); at >= 0 && at < end; at = text.indexOf('\t', at + 1)) {
+    out += text.slice(from, at) + ' '.repeat(map.toColumn(at + 1) - map.toColumn(at));
+    from = at + 1;
+  }
+  return out + text.slice(from, end);
 }
 
 /** The start of a text, at most `width` columns wide. */
@@ -333,8 +389,8 @@ export function keepEnd(text: string, width: number): string {
 
 /**
  * Puts typed text into a line at index `at`. Overtyping replaces as many columns as the
- * text takes, so the text after it keeps its place; half of a wide character that is left
- * over becomes a blank. An input method or a slow line can send a cluster in pieces. A piece
+ * text takes, so the text after it keeps its place; what is left over of a wide character
+ * becomes blanks, and a tab that is only partly typed over stays, narrower. An input method or a slow line can send a cluster in pieces. A piece
  * that only extends the character before it takes no column, so it replaces nothing.
  */
 export function typeInto(text: string, at: number, typed: string, insert: boolean): { readonly text: string; readonly at: number } {
@@ -348,8 +404,15 @@ export function typeInto(text: string, at: number, typed: string, insert: boolea
   let rest = to === from ? at : Math.max(at, map.toIndex(to));
   let blank = '';
   if (to !== from && rest < base.length && map.toColumn(rest) < to) {
-    blank = ' ';
-    rest = map.cluster(rest)[1];
+    const after = map.cluster(rest)[1];
+    if (base.charAt(rest) === '\t') {
+      // The typed text ends inside a tab. The tab stays in the file and still reaches the same
+      // stop, only narrower, so the text after it keeps its place and gofmt or make see no blanks.
+    } else {
+      // The rest of a wide character becomes blanks, so the text after it stays put.
+      blank = ' '.repeat(Math.max(1, map.toColumn(after) - to));
+      rest = after;
+    }
   }
   return { text: before + typed + blank + base.slice(rest), at: end };
 }

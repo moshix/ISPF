@@ -7,13 +7,13 @@ import { processLineCommands, type Marks } from './linecmd.ts';
 import { autonumber, checkNumberMode, numberBounds, numberNewLines, shownNumber } from './numbers.ts';
 import { PickedLines, type PickState } from './picked.ts';
 import { clearsLineCommands, executePrimary, isMacroName, splitCommands } from './primary.ts';
-import { defaultProfile, type EditProfile, type HiliteLanguage } from './profile.ts';
+import { defaultProfile, profileTabSize, type EditProfile, type HiliteLanguage } from './profile.ts';
 import type { FuzzyMatcher } from './fuzzy.ts';
 import { CommandError, nextHit, type Columns, type Context, type Direction, type LetterCase, type SearchString } from './search.ts';
 import { LineStore, type EditLine, type Label } from './store.ts';
 import { columnShift, dataShift, flow, paragraphLength, splitAtBounds, type Bounds } from './text.ts';
 import { entryLines, entryRows, indexAt as entryIndexAt, placeOf, reach, type EntryPlace, type EntryRow } from './textentry.ts';
-import { clusterEnd, clusterStart, codePointWidth, columnMap, eachCluster, isPlain, keepEnd, padColumns, sliceColumns, textColumns, typeInto } from './width.ts';
+import { clusterEnd, clusterStart, codePointWidth, columnMap, eachCluster, getTabSize, isPlain, keepEnd, padColumns, setTabSize, sliceColumns, textColumns, typeInto } from './width.ts';
 
 export interface LoadedLine {
   readonly text: string;
@@ -67,8 +67,8 @@ export interface Cursor {
   col: number;
   /** In the first or second HEX row of the line, on the digits of the character at `col`. */
   hex?: 1 | 2;
-  /** In the second column of a wide character, which has its digits in two columns. */
-  half?: 0 | 1;
+  /** Columns past the first of the character at `col`: 1 in the second half of a wide character, up to 7 in a tab. */
+  half?: number;
 }
 export const TOP_ID = -1;
 export const BOTTOM_ID = -2;
@@ -650,6 +650,8 @@ export class EditSession {
    * line, or in the middle of a low window, and highlighted until the next Enter.
    */
   arriveAt(index: number, col: number): void {
+    // Called before any key, for example for a line and column given on the command line.
+    this.useTabSize();
     if (this.store.at(index)?.excluded) this.store.update(index, { excluded: false });
     const line = this.store.at(index);
     if (!line) return;
@@ -782,6 +784,8 @@ export class EditSession {
 
   /** Handles one event. `keys` maps function keys to commands. */
   async handle(event: InputEvent, keys: (n: number) => string = () => ''): Promise<void> {
+    // Tab stops are one setting for all column maps; this session's profile applies to its keys.
+    this.useTabSize();
     const { top } = this;
     if (event.type !== 'resize') this.alarm = false;
     if (event.type !== 'resize' && this.arrived) this.arrived = event.type === 'key' && event.key === 'Enter' ? undefined : { ...this.arrived, place: false };
@@ -817,6 +821,7 @@ export class EditSession {
   }
 
   resize(rows: number, cols: number): void {
+    this.useTabSize();
     const wanted = { rows: Math.max(MIN_ROWS, rows), cols: Math.max(MIN_COLS, cols) };
     if (wanted.rows === this.rows && wanted.cols === this.cols) return;
     const { zone } = this.cursor;
@@ -986,6 +991,7 @@ export class EditSession {
 
   /** Runs the typed line commands. Throws CommandError and runs none when one is wrong. */
   processTyped(): void {
+    this.useTabSize();
     if (processLineCommands(this).inserted) this.insertedLines = true;
   }
 
@@ -1060,6 +1066,8 @@ export class EditSession {
 
   /** Runs one primary command; errors become messages. Returns the return code. */
   async execute(command: string): Promise<number> {
+    // A front end runs commands such as END outside handle, maybe after another split screen drew.
+    this.useTabSize();
     try {
       return await executePrimary(this, command);
     } catch (e) {
@@ -1327,12 +1335,17 @@ export class EditSession {
     const map = columnMap(this.cursorText);
     const index = map.toIndex(Math.max(0, column));
     this.cursor.col = index;
-    this.cursor.half = Math.max(0, column) > map.toColumn(index) ? 1 : 0;
+    // A tab has its digits in its first column only, so the cursor never stands on its blanks.
+    this.cursor.half = this.cursorText.charAt(index) === '\t' ? 0 : Math.max(0, Math.max(0, column) - map.toColumn(index));
   }
 
   /** Left and Right go one column, through both columns of a wide character. */
   private stepHex(direction: 1 | -1): void {
-    const column = columnMap(this.cursorText).toColumn(this.cursor.col) + (this.cursor.half ?? 0) + direction;
+    const map = columnMap(this.cursorText);
+    // Right from a tab goes past the blank columns it reaches over.
+    const column = direction > 0 && this.cursorText.charAt(this.cursor.col) === '\t'
+      ? map.toColumn(this.cursor.col + 1)
+      : map.toColumn(this.cursor.col) + (this.cursor.half ?? 0) + direction;
     if (column < 0) this.cursor = { zone: 'lc', id: this.cursor.id, col: LC_WIDTH - 1 };
     else this.setHexColumn(column);
   }
@@ -1369,9 +1382,10 @@ export class EditSession {
       const text = line.text.padEnd(c.col + 1);
       const [from, to] = columnMap(text).cluster(c.col);
       const cluster = text.slice(from, to);
-      const columns = textColumns(cluster);
+      // A tab has its two digits in its first column; its other columns are blank.
+      const columns = cluster === '\t' ? 1 : textColumns(cluster);
       const code = cluster.length === 1 ? cluster.charCodeAt(0) : Infinity;
-      if (code >= 256 ** columns) { this.alarm = true; return; }
+      if (code >= 256 ** columns || (c.half ?? 0) >= columns) { this.alarm = true; return; }
       const digits = [...code.toString(16).toUpperCase().padStart(2 * columns, '0')];
       digits[2 * (c.half ?? 0) + c.hex - 1] = ch.toUpperCase();
       const value = parseInt(digits.join(''), 16);
@@ -2184,7 +2198,26 @@ export class EditSession {
 
   // -------------------------------------------------------------- render
 
+  /** Makes the tab size of this session's profile the one that column maps use. */
+  useTabSize(): void {
+    setTabSize(profileTabSize(this.profile));
+  }
+
+  /**
+   * Draws the screen with the tab size of this profile. A split screen draws the other session
+   * too, maybe while a macro of this one waits, so the size before is put back afterwards.
+   */
   render(): ScreenFrame {
+    const before = getTabSize();
+    this.useTabSize();
+    try {
+      return this.renderScreen();
+    } finally {
+      setTabSize(before);
+    }
+  }
+
+  private renderScreen(): ScreenFrame {
     const g = new Grid(this.rows, this.cols);
     this.updateBlocks();
     this.layout = this.buildLayout();
@@ -2368,7 +2401,14 @@ function hexDigits(text: string, from: number, width: number, digit: 0 | 1): str
   const start = map.toIndex(from);
   const visible = text.slice(start, map.cluster(map.toIndex(from + width))[1]);
   let out = '';
+  let at = start;
   eachCluster(visible, (cluster, columns) => {
+    at += cluster.length;
+    if (cluster === '\t') {
+      // 09 in the first column of the tab, and blanks in the columns it reaches over.
+      out += (digit ? '9' : '0') + ' '.repeat(map.toColumn(at) - map.toColumn(at - 1) - 1);
+      return;
+    }
     const code = cluster.length === 1 ? cluster.charCodeAt(0) : Infinity;
     if (code >= 256 ** columns) { out += '?'.repeat(columns); return; }
     const hex = code.toString(16).toUpperCase().padStart(2 * columns, '0');

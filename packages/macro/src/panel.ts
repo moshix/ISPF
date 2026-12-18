@@ -1,4 +1,4 @@
-import { CommandError, textColumns, type Color } from '@ispf/core';
+import { CommandError, expandTabs, textColumns, type Color } from '@ispf/core';
 import { showMessage, substitute, type DialogMessage, type ShownMessage } from './messages.ts';
 
 /**
@@ -457,7 +457,8 @@ function segments(row: string, attrs: ReadonlyMap<string, Attribute>, defaults: 
   // Text before the first attribute character is low-intensity text.
   let current = { attr: attrs.get(defaults[1]!)!, col: 0, text: '' };
   let col = 0;
-  for (const ch of row) {
+  // A tab in a panel body becomes blanks to its tab stop, as Grid.put draws it.
+  for (const ch of row.includes('\t') ? expandTabs(row) : row) {
     const attr = attrs.get(ch);
     if (attr) {
       out.push(current);

@@ -5,7 +5,7 @@ import { destinationIndex } from './linecmd.ts';
 import { hiliteLanguage } from './hilite.ts';
 import { numberFormat, numberOff, numberOn, unnumber, type NumberFormat } from './numbers.ts';
 import { PICK, type MovedText } from './picked.ts';
-import { profileLines } from './profile.ts';
+import { profileLines, profileTabSize } from './profile.ts';
 import {
   CommandError, compile, nextHit, previousHit, replaceHit, replacement,
   type Columns, type Context, type Direction, type Hit, type LetterCase, type SearchString, type StringType,
@@ -13,6 +13,7 @@ import {
 import type { EditSession, FindState } from './session.ts';
 import { splitAtBounds } from './text.ts';
 import type { EditLine } from './store.ts';
+import { MAX_TAB_SIZE, setTabSize } from './width.ts';
 
 export interface Token {
   readonly text: string;
@@ -809,6 +810,8 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     if (name) {
       const stored = s.host.loadProfile(name);
       s.profile = { ...stored, name };
+      // The other profile can have another tab size, which the rest of this interaction uses.
+      s.useTabSize();
       s.insertMode = s.insertSetting;
       s.refreshLanguage();
     }
@@ -838,7 +841,19 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     s.saveProfile();
     return 0;
   },
-  CAPS: toggle('caps'), HEX: toggle('hex'), NULLS: toggle('nulls'), TABS: toggle('tabs'), RECOVERY: toggle('recovery'),
+  CAPS: toggle('caps'), HEX: toggle('hex'), NULLS: toggle('nulls'), RECOVERY: toggle('recovery'),
+  // TAB n sets the columns between tab stops; TABS ON and TABS OFF are the ISPF command.
+  TABS: (s, a, t) => {
+    const words = wordsIn(t);
+    if (words.length !== 1 || !/^\d+$/.test(words[0] ?? '')) return toggle('tabs')(s, a, t);
+    const size = Number(words[0]);
+    if (size < 1 || size > MAX_TAB_SIZE) throw new CommandError('Invalid tab size', `Use TAB n with n from 1 to ${MAX_TAB_SIZE} (now ${profileTabSize(s.profile)})`);
+    s.profile.tabSize = size;
+    setTabSize(size);
+    s.saveProfile();
+    s.setMessage(`Tab size ${size}`, `Tab stops are every ${size} columns`);
+    return 0;
+  },
   AUTOSAVE: (s, _a, t) => {
     const words = wordsIn(t);
     s.profile.autosave = onOff(words.filter((w) => w === 'ON' || w === 'OFF'), s.profile.autosave);
