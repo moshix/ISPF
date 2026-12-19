@@ -173,13 +173,19 @@ export function jobEnd(listLine: string, listing: string): JobEnd | undefined {
 /** The forms of a JES job id. It goes into FTP commands and a file name, so nothing else is taken. */
 const JOB_ID = /^(JOB\d{5}|J\d{7}|JOB\d{7}|[A-Z]{1,3}\d{5,7})$/;
 
-/** The JES job id in a reply such as "250-It is known to JES as JOB01234": JOBnnnnn, Jnnnnnnn or JOBnnnnnnn. */
+/**
+ * The JES job id in a reply such as "250-It is known to JES as JOB01234". Without that phrase the
+ * whole text is searched for JOBnnnnn, Jnnnnnnn or JOBnnnnnnn.
+ */
 export function jesJobId(text: string): string | undefined {
   const valid = (id: string | undefined): string | undefined => {
     const v = id?.replace(/[.,]$/, '').toUpperCase();
     return v && JOB_ID.test(v) ? v : undefined;
   };
-  return valid(/known to JES as (\S+)/i.exec(text)?.[1]) ?? valid(/\b(JOB\d{5}(?:\d\d)?|J\d{7})\b/.exec(text)?.[1]);
+  // When the host names the job, only that name counts: a malformed one is not replaced by a guess from the rest of the text.
+  const named = /known to JES as (\S+)/i.exec(text);
+  if (named) return valid(named[1]);
+  return valid(/\b(JOB\d{5}(?:\d\d)?|J\d{7})\b/.exec(text)?.[1]);
 }
 
 // ------------------------------------------------------------------ results
@@ -621,7 +627,7 @@ export async function submitFtp(run: FtpRun): Promise<SubmitResult> {
     const submitted = `JOB ${job.name}${jobId ? `(${jobId})` : ''} SUBMITTED`;
     if (!jobId) {
       await ftp.quit();
-      return { short: submitted, long: `${submitted}, but the host told no job number, so its output cannot be fetched`, severity: 'warning' };
+      return { short: submitted, long: `${submitted}, but the host gave no usable job number, so its output cannot be fetched`, severity: 'warning' };
     }
     if (!s.wait) {
       await ftp.quit();

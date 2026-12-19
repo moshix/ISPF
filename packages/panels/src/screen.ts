@@ -1,4 +1,4 @@
-import { Grid, LongText, clusterEnd, clusterStart, columnMap, drawCommandLine, drawTitleRow, fieldShift, isPlain, keepEnd, keepStart, messageText, messageWidth, padColumns, sliceColumns, textColumns, typeInto, type Color, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { Grid, LongText, clusterEnd, clusterStart, columnMap, drawCommandLine, drawTitleRow, fieldShift, isPlain, keepEnd, keepStart, messageText, messageWidth, nextWordStart, padColumns, previousWordStart, sliceColumns, textColumns, typeInto, type Color, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
 import { layoutForm, type FieldSpec, type FormLayout, type FormRow } from './formlayout.ts';
 
 /** One panel on the application's stack. */
@@ -72,6 +72,15 @@ export class TextField {
       case 'Right': if (this.cursor >= this.value.length) return false; this.cursor = columnMap(this.value).cluster(this.cursor)[1]; return true;
       case 'Home': this.cursor = 0; return true;
       case 'End': this.cursor = this.value.trimEnd().length; return true;
+      // The word and line keys of the editor, so that Ctrl with the arrows, 0 and $ work in every field.
+      case 'WordLeft': this.cursor = previousWordStart(this.value, this.cursor); return true;
+      case 'WordRight': this.cursor = nextWordStart(this.value, this.cursor); return true;
+      case 'LineStart': this.cursor = 0; return true;
+      case 'LineEnd': {
+        const end = this.value.trimEnd().length;
+        this.cursor = end ? clusterStart(this.value, end - 1) : 0;
+        return true;
+      }
       case 'Backspace':
         if (this.cursor > 0) {
           const at = clusterStart(this.value, this.cursor - 1);

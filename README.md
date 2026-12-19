@@ -247,13 +247,17 @@ It works for all languages of `HILITE`, also with the colors off, and the editor
 | F1 | Help for the panel. After a message it first explains the message. In the tutorial it shows the list of topics |
 | F3 | Leave. If the file has changes, type `S` to save them or `D` to drop them; F3 again goes back to editing |
 | F5, F6 | Repeat FIND, repeat CHANGE |
-| F7, F8, F10, F11 | Scroll up, down, left, right |
+| F7, F8 | Scroll up, down |
+| F10, F11 | Shift the view left, right by half its width. A number typed on the command line first scrolls that many columns |
 | F12 | Bring back the last command |
-| Cmd or Ctrl with Z, X, C, V, A | Undo, cut, copy, paste, select all |
-| Cmd + and Cmd − (macOS), Ctrl + and Ctrl − (Linux, Windows) | Larger and smaller text in the window; with 0, the normal size |
+| Ctrl+Left, Ctrl+Right | To the start of the previous, the next word of the line. On macOS also Option with the arrows, because macOS keeps Ctrl with the arrows for its spaces unless you turn that off in the keyboard settings |
+| Ctrl+0, Ctrl+$ | To the first, the last character of the line |
+| Ctrl+G | To the first line of the file; press it twice quickly for the last line |
+| Cmd or Ctrl with Z, X, C, V, A | Undo, cut, copy, paste, select all. Ctrl+Z undoes on macOS too |
+| Cmd + and Cmd − (macOS), Ctrl + and Ctrl − (Linux, Windows) | Larger and smaller text in the window; with 0, the normal size (on Linux and Windows the 0 of the keypad, because Ctrl+0 goes to the start of the line) |
 | Esc | Stop a running macro and undo its changes |
 
-Function keys can be changed in option 0.3. Shift+F1 to Shift+F12 are F13 to F24. Where a terminal does not send them, press Esc and then Shift and a number. In a terminal, change the text size with the terminal's own keys.
+Ctrl+0 and Ctrl+$ need a terminal that reports Ctrl with digits, such as kitty, WezTerm, Ghostty or iTerm2 with CSI u turned on; elsewhere Ctrl+4 goes to the last character too. Function keys can be changed in option 0.3. Shift+F1 to Shift+F12 are F13 to F24. Where a terminal does not send them, press Esc and then Shift and a number. In a terminal, change the text size with the terminal's own keys.
 
 ### Commands and shells
 

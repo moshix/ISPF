@@ -119,6 +119,15 @@ export const TOPICS: readonly TutorialTopic[] = [
       { text: 'The left column takes line commands. [[Enter]] runs them.' },
       { text: 'Type in the data area at any time. [[Tab]] moves between fields.' },
       { text: '[[Cmd]] or [[Ctrl]] with [[Z]], [[X]], [[C]], [[V]] and [[A]] work as in other programs.' },
+      { heading: 'Moving in the text' },
+      {
+        terms: [
+          ['Ctrl+Left  Ctrl+Right', 'To the start of the previous or the next word'],
+          ['Ctrl+0  Ctrl+$', 'To the first or the last character of the line'],
+          ['Ctrl+G', 'To the first line; twice quickly, to the last line'],
+          ['F10  F11', 'Shift the view left or right by half its width'],
+        ],
+      },
       { heading: 'Saving and leaving' },
       {
         terms: [

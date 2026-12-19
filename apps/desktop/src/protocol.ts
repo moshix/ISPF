@@ -42,6 +42,7 @@ export const isZoom = (v: unknown): v is Zoom => ZOOMS.some((z) => z === v);
 const KEYS: Record<NamedKey, true> = {
   Enter: true, Tab: true, BackTab: true, Escape: true, Backspace: true, Delete: true, Insert: true, Home: true, End: true,
   PageUp: true, PageDown: true, Up: true, Down: true, Left: true, Right: true, EraseEof: true,
+  WordLeft: true, WordRight: true, LineStart: true, LineEnd: true, Top: true,
 };
 const MAX_SIZE = 1000;
 /** A width or height in pixels that the page asks for. */

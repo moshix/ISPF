@@ -2,7 +2,7 @@ import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { Grid, codePointWidth, columnMap, displayChar, eachCluster, eachGlyph, glyph, isPlain, keepEnd, padColumns, runCells, sliceColumns, textColumns, typeInto, type ScreenFrame } from '@ispf/core';
+import { Grid, codePointWidth, columnMap, displayChar, eachCluster, eachGlyph, glyph, isPlain, expandTabs, keepEnd, padColumns, runCells, sliceColumns, textColumns, typeInto, type ScreenFrame } from '@ispf/core';
 
 const clusters = (text: string): string[] => {
   const out: string[] = [];
@@ -11,7 +11,7 @@ const clusters = (text: string): string[] => {
 };
 const FAMILY = '👨‍👩‍👧‍👦';
 const SCOTLAND = '🏴\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}';
-const SAMPLES = ['a', ' ', '\t', 'é', 'é', '日', 'ｱ', '한', '한', '😀', FAMILY, '🇩🇪', '🇫', '👍🏽', '❤️', '❤', '1️⃣', SCOTLAND, 'क्षि', 'กำ', 'ש', 'م', '́', '​', '‮', '\ud83d', '\ude00', '\0', '\x1b', '؀', '\r\n'];
+const SAMPLES = ['a', ' ', '\t', 'é', 'é', '日', 'ｱ', '한', '한', '😀', FAMILY, '🇩🇪', '🇫', '👍🏽', '❤️', '❤', '1️⃣', SCOTLAND, 'क्षि', 'กำ', 'ש', 'م', '́', '​', '‮', '\ud83d', '\ude00', '\0', '\x1b', '؀', '\r\n', '\u{1F3FB}', '\uFF9E', '\u200d', '\u200c', '\uFE0F'];
 /** Any mixture of single units, whole characters and clusters. */
 const anyText = fc.array(fc.oneof(fc.constantFrom(...SAMPLES), fc.string({ unit: 'binary', maxLength: 3 }), fc.string({ unit: 'grapheme', maxLength: 3 })), { maxLength: 12 }).map((a) => a.join(''));
 
@@ -47,7 +47,7 @@ describe('width of characters', () => {
   });
 
   it('shows placeholders for everything that could control a terminal', () => {
-    for (const [ch, shown] of [['\t', '»'], ['\x1b', '.'], ['\x9b', '.'], ['‮', '.'], ['⁦', '.'], ['​', '.'], ['́', '.'], ['\ud83d', '▯'], ['\ude00', '▯'], ['', '▯'], [' ', ' ']] as const) {
+    for (const [ch, shown] of [['\t', ' '], ['\x1b', '.'], ['\x9b', '.'], ['‮', '.'], ['⁦', '.'], ['​', '.'], ['́', '.'], ['\ud83d', '▯'], ['\ude00', '▯'], ['', '▯'], [' ', ' ']] as const) {
       expect(displayChar(ch), ch.charCodeAt(0).toString(16)).toBe(shown);
     }
     // Invisible characters inside a cluster go, and a million marks on one letter become a few.
@@ -112,6 +112,30 @@ describe('index and column', () => {
     }));
   });
 
+  it('keeps the columns of a tab and what follows it', () => {
+    // Since 0.8.0 a tab reaches to the next tab stop. What is left of a cut tab must fit
+    // into the width, and a cluster after the blanks of a tab must not join them.
+    const pinned = ['\t', '\t\u0301', '\t\t\u0301', '\t\u{1F3FB}', '\t\u{1F3FB}\u{1F3FB}', '\t\uFF9E\uFF9F', '\t\u200d\u0301', '\t\u200c\u0301\u0301',
+      '\t\u200d\u{1F3FB}\u0301', '\t\uFE0F\u20E3', 'あ\t\u0301x', '\tab'];
+    for (const text of pinned) {
+      expect(textColumns(expandTabs(text)), JSON.stringify(text)).toBe(textColumns(text));
+      for (let from = 0; from <= textColumns(text) + 2; from++) {
+        for (let width = 0; width <= textColumns(text) + 2; width++) {
+          expect(textColumns(sliceColumns(text, from, width)), JSON.stringify([text, from, width])).toBe(width);
+        }
+      }
+    }
+    expect(sliceColumns('\t', 1, 1)).toBe(' ');
+    expect(sliceColumns('\t', 1, 2)).toBe('  ');
+    expect(sliceColumns('\tab', 2, 3)).toBe('  a');
+    expect(expandTabs('\t\u0301')).toBe('    .');
+    expect(expandTabs('\tab')).toBe('    ab');
+    expect(expandTabs('あ\t\u0301x')).toBe('あ  .x');
+    fc.assert(fc.property(anyText, (text) => {
+      expect(textColumns(expandTabs(text))).toBe(textColumns(text));
+    }));
+  });
+
   it('replaces columns when overtyping', () => {
     expect(typeInto('abcd', 0, '日', false)).toEqual({ text: '日cd', at: 1 });
     expect(typeInto('日本', 0, 'x', false)).toEqual({ text: 'x 本', at: 1 });
@@ -162,8 +186,10 @@ describe('column maps', () => {
     fc.assert(fc.property(runs, (text) => {
       const map = columnMap(text);
       let [index, column] = [0, 0];
-      for (const c of clusters(text)) {
-        const { width } = glyph(c);
+      // The widths of eachCluster: a tab reaches to the next tab stop, so its width depends on its column.
+      const widths: [string, number][] = [];
+      eachCluster(text, (c, w) => widths.push([c, w]));
+      for (const [c, width] of widths) {
         for (let i = 0; i < c.length; i++) {
           expect([map.toColumn(index + i), map.cluster(index + i)]).toEqual([column, [index, index + c.length]]);
         }

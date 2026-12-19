@@ -65,6 +65,9 @@ const KITTY_KEYPAD: readonly (NamedKey | undefined)[] = [
 const key = (name: NamedKey, shift = false): InputEvent =>
   shift ? { type: 'key', key: name, shift } : { type: 'key', key: name };
 
+/** Ctrl or Alt makes Left and Right move by words. */
+const WORD_KEYS: Readonly<Partial<Record<NamedKey, NamedKey>>> = { Left: 'WordLeft', Right: 'WordRight' };
+
 function functionKey(number: number, shift = false): InputEvent[] {
   const n = shift && number <= 12 ? number + 12 : number;
   return n >= 1 && n <= 24 ? [{ type: 'function', number: n }] : [];
@@ -81,6 +84,7 @@ function controlKey(code: number): DecodedEvent[] {
     case 0x01: return [{ type: 'edit', action: 'selectAll' }];
     case 0x03: return [{ type: 'edit', action: 'copy' }];
     case 0x05: return [key('EraseEof')];
+    case 0x07: return [key('Top')];
     case 0x08: case 0x7f: return [key('Backspace')];
     case 0x09: return [key('Tab')];
     case 0x0a: case 0x0d: return [key('Enter')];
@@ -89,6 +93,8 @@ function controlKey(code: number): DecodedEvent[] {
     case 0x18: return [{ type: 'edit', action: 'cut' }];
     case 0x19: return [{ type: 'edit', action: 'redo' }];
     case 0x1a: return [{ type: 'edit', action: 'undo' }];
+    // Ctrl+4, and so Ctrl+$, in terminals without the Kitty protocol.
+    case 0x1c: return [key('LineEnd')];
     default: return [];
   }
 }
@@ -293,6 +299,11 @@ export class KeyDecoder {
       this.emit([key('Escape')]);
       return 1;
     }
+    // macOS Terminal sends ESC b and ESC f for Option with Left and Right.
+    if (next === 0x62 || next === 0x66) {
+      this.emit([key(next === 0x62 ? 'WordLeft' : 'WordRight')]);
+      return 2;
+    }
     // Elsewhere other Alt combinations mean nothing and must not type their letter.
     return at + 1 + length > data.length ? 0 : 1 + length;
   }
@@ -313,10 +324,13 @@ export class KeyDecoder {
     if (final < 0x40 || final > 0x7e) return i - at;
     const letter = String.fromCharCode(final);
     const params = data.toString('latin1', at + 2, i).split(';').map(Number);
-    const { shift } = modifiers(params.at(-1) || 1);
+    const mods = modifiers(params.at(-1) || 1);
+    const { shift } = mods;
     const named = LETTER_KEYS[letter] ?? RXVT_ARROWS[letter];
+    // rxvt sends small letters here for the arrows with Ctrl.
+    const word = mods.ctrl || mods.alt || (!LETTER_KEYS[letter] && !!RXVT_ARROWS[letter]);
     if (final >= 0x50 && final <= 0x53) this.emit(functionKey(final - 0x4f, shift));
-    else if (named) this.emit([key(named, shift)]);
+    else if (named) this.emit([this.arrow(named, shift, word)]);
     else if (letter === 'M') this.emit([key('Enter')]);
     else if (letter === 'X') this.emit([{ type: 'text', text: '=' }]);
     // The application keypad: j to y are the characters * to 9.
@@ -369,7 +383,7 @@ export class KeyDecoder {
     const mods = modifiers(fields[1]?.[0] || 1);
     const named = LETTER_KEYS[final];
     if (named) {
-      this.emit([key(named, mods.shift)]);
+      this.emit([this.arrow(named, mods.shift, mods.ctrl || mods.alt)]);
     } else if (final >= 'P' && final <= 'S') {
       this.emit(functionKey(final.charCodeAt(0) - 0x4f, mods.shift));
     } else if (RXVT_ARROWS[final]) {
@@ -377,7 +391,7 @@ export class KeyDecoder {
     } else if (final === 'Z') {
       this.emit([key('BackTab')]);
     } else if (final === 'u') {
-      this.unicodeKey(first, mods, fields[0]?.[2]);
+      this.unicodeKey(first, mods, fields[0]?.[2], fields[0]?.[1]);
     } else if (final === '~' && first === 27) {
       // The modifyOtherKeys form of xterm: 27;modifiers;code~
       this.unicodeKey(fields[2]?.[0] ?? 0, mods);
@@ -386,6 +400,15 @@ export class KeyDecoder {
     } else if ('~$^@'.includes(final)) {
       this.vtKey(first, mods.shift || final === '$' || final === '@');
     }
+  }
+
+  /**
+   * An arrow key. With Ctrl or Alt, Left and Right are the word keys, except in a
+   * terminal panel: the program there gets the plain arrow, as before.
+   */
+  private arrow(name: NamedKey, shift: boolean, word: boolean): InputEvent {
+    const wordKey = word && !this.raw ? WORD_KEYS[name] : undefined;
+    return key(wordKey ?? name, shift);
   }
 
   /** A control character below 0x20, or DEL. */
@@ -406,8 +429,9 @@ export class KeyDecoder {
    * A key reported by its Unicode code point, or by a private Kitty code. `base` is
    * the same key on a US keyboard. It serves the shortcuts only where the layout has
    * no Latin letter or digit of its own: Ctrl+C on Dvorak must stay the key marked C.
+   * `shifted` is the character that Shift gives on the key, such as $ for 4 on a US keyboard.
    */
-  private unicodeKey(code: number, mods: Modifiers, base = 0): void {
+  private unicodeKey(code: number, mods: Modifiers, base = 0, shifted = 0): void {
     if (code === 27) {
       if (this.raw) this.emit([key('Escape')]);
       else this.escapeHeld = true;
@@ -433,7 +457,11 @@ export class KeyDecoder {
         else if (letter >= '@' && letter <= 'z') this.emit(this.control(letter.charCodeAt(0) & 0x1f));
         return;
       }
-      if (letter === 'z' && mods.shift) this.emit([{ type: 'edit', action: 'redo' }]);
+      // Ctrl+0 and Ctrl+$ go to the ends of the line. $ needs Shift on most layouts.
+      const typed = mods.shift && shifted ? String.fromCharCode(shifted) : letter;
+      if (typed === '$' || (letter === '4' && mods.shift && !shifted)) this.emit([key('LineEnd')]);
+      else if (typed === '0') this.emit([key('LineStart')]);
+      else if (letter === 'z' && mods.shift) this.emit([{ type: 'edit', action: 'redo' }]);
       else if (letter >= 'a' && letter <= 'z') this.emit(controlKey(letter.charCodeAt(0) & 0x1f));
       return;
     }

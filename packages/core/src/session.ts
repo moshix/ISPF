@@ -13,7 +13,7 @@ import { CommandError, nextHit, type Columns, type Context, type Direction, type
 import { LineStore, type EditLine, type Label } from './store.ts';
 import { columnShift, dataShift, flow, paragraphLength, splitAtBounds, type Bounds } from './text.ts';
 import { entryLines, entryRows, indexAt as entryIndexAt, placeOf, reach, type EntryPlace, type EntryRow } from './textentry.ts';
-import { clusterEnd, clusterStart, codePointWidth, columnMap, eachCluster, getTabSize, isPlain, keepEnd, padColumns, setTabSize, sliceColumns, textColumns, typeInto } from './width.ts';
+import { clusterEnd, clusterStart, codePointWidth, columnMap, eachCluster, getTabSize, isPlain, keepEnd, nextWordStart, padColumns, previousWordStart, setTabSize, sliceColumns, textColumns, typeInto, wordStarts } from './width.ts';
 
 export interface LoadedLine {
   readonly text: string;
@@ -152,6 +152,8 @@ const BLOCK_COLORS: readonly Color[] = ['blue', 'yellow', 'pink', 'turquoise'];
 /** Marks a line command position the user has not typed on. */
 const UNTYPED = '\0';
 const UNDO_LIMIT = 500;
+/** A second Ctrl+G within this many milliseconds goes to the last line instead of the first. */
+export const DOUBLE_KEY_MS = 500;
 /** Commands that go to another screen. This session must not run what is typed after them. */
 const LEAVES_SCREEN = /^\s*(BUILTIN\s+)*(SPLIT|SWAP|START|AI)(?=\s|$)/i;
 
@@ -285,6 +287,8 @@ export class EditSession {
    * before it, so the column is remembered as long as nothing else moves the cursor.
    */
   private goal: { readonly id: number; readonly col: number; readonly column: number } | undefined;
+  /** When Ctrl+G last went to the top, for the double press that goes to the bottom. */
+  private topPressed = -Infinity;
   /** Where the last typed text ended. The next piece of an unfinished cluster goes exactly there. */
   private typedTo: { readonly id: number; readonly col: number } | undefined;
 
@@ -788,6 +792,8 @@ export class EditSession {
     this.useTabSize();
     const { top } = this;
     if (event.type !== 'resize') this.alarm = false;
+    // Only Ctrl+G right after Ctrl+G is the double press; any other key in between ends it.
+    if (event.type !== 'resize' && !(event.type === 'key' && event.key === 'Top')) this.topPressed = -Infinity;
     if (event.type !== 'resize' && this.arrived) this.arrived = event.type === 'key' && event.key === 'Enter' ? undefined : { ...this.arrived, place: false };
     if (event.type === 'text' || event.type === 'paste' || event.type === 'key') this.long.hideOver(this.screenPosition().row);
     switch (event.type) {
@@ -818,6 +824,8 @@ export class EditSession {
     // visible line. When HEX or COLS took rows, the line of the cursor comes back into view.
     if (this.top === top && this.cursorIndex() >= 0) this.showLine(this.cursorIndex());
     this.keepCursorVisible();
+    // Also after the ways out of enter() that empty the command line early, such as a question on leaving.
+    this.clampCommandCursor();
   }
 
   resize(rows: number, cols: number): void {
@@ -857,10 +865,14 @@ export class EditSession {
   }
 
   /** A function key keeps what is typed on the command line as the operand of its command. */
-  async runKey(command: string): Promise<void> {
-    if (!command) return;
+  async runKey(keyCommand: string): Promise<void> {
+    if (!keyCommand) return;
     const typed = this.command.trim();
-    const verb = command.trim().split(/\s+/)[0]?.toUpperCase() ?? '';
+    const words = keyCommand.trim().split(/\s+/);
+    const verb = words[0]?.toUpperCase() ?? '';
+    // A key for LEFT or RIGHT without its own amount shifts the view by half its width,
+    // whatever the scroll field says. An amount typed on the command line still wins.
+    const command = (verb === 'LEFT' || verb === 'RIGHT') && words.length === 1 ? `${verb} HALF` : keyCommand;
     const scrollAmount = /^(\d+|M|MAX|P|PAGE|H|HALF|C|CSR|D|DATA)$/i;
     if (this.te && ['UP', 'DOWN', 'LEFT', 'RIGHT'].includes(verb) && (!typed || scrollAmount.test(typed))) {
       // Scrolling keeps text entry going, so that the rest of a long area can be reached.
@@ -986,7 +998,16 @@ export class EditSession {
     if (redoable) this.redoVersion = this.store.version;
     this.clampTop();
     if (this.cursor.id > 0 && this.store.indexOf(this.cursor.id) < 0) this.cursor = { zone: 'cmd', id: 0, col: 0 };
+    // As in ISPF, a command that was entered puts the cursor at the start of the command line,
+    // also when its text stays there: after & or when it failed.
+    if (this.cursor.zone === 'cmd' && typedCommand.trim()) this.cursor = { zone: 'cmd', id: 0, col: 0 };
+    this.clampCommandCursor();
     this.group++;
+  }
+
+  /** A command ran and its text is gone: the cursor goes back with it instead of staying where the typing ended. */
+  private clampCommandCursor(): void {
+    if (this.cursor.zone === 'cmd' && this.cursor.col > this.command.length) this.cursor = { zone: 'cmd', id: 0, col: this.command.length };
   }
 
   /** Runs the typed line commands. Throws CommandError and runs none when one is wrong. */
@@ -1360,6 +1381,8 @@ export class EditSession {
         else this.cursor = { zone: 'cmd', id: 0, col: 0 };
         break;
       case 'End': this.setHexColumn(textColumns(this.cursorText.trimEnd())); break;
+      case 'LineStart': this.setHexColumn(0); break;
+      case 'LineEnd': this.setHexColumn(Math.max(0, textColumns(this.cursorText.trimEnd()) - 1)); break;
       // The digits are typed over. Deleting one would change the characters after it.
       default: this.alarm = true;
     }
@@ -1768,11 +1791,26 @@ export class EditSession {
     // Tab leaves the HEX rows like the text of the line.
     if (this.cursor.hex && (key === 'Tab' || key === 'BackTab')) this.cursor = { zone: this.cursor.zone, id: this.cursor.id, col: this.cursor.col };
     const c = this.cursor;
-    const arrows = ['Up', 'Down', 'Left', 'Right', 'Home', 'End'];
+    const arrows = ['Up', 'Down', 'Left', 'Right', 'Home', 'End', 'WordLeft', 'WordRight', 'LineStart', 'LineEnd', 'Top'];
     if (arrows.includes(key)) {
       this.endStep();
       if (shift && c.zone === 'text' && !c.hex) this.anchor ??= { id: c.id, col: c.col };
       else this.anchor = undefined;
+    }
+    if (key === 'Top') {
+      this.topOrBottom();
+      return;
+    }
+    // From the line command area these keys go to the text of the line, as Right does at its end.
+    if (c.zone === 'lc' && (key === 'WordRight' || key === 'LineStart' || key === 'LineEnd')) {
+      const own = this.store.at(this.cursorIndex());
+      if (!own || own.excluded) return;
+      // Ctrl+Right enters at the first word that can be seen, the word there included.
+      const seen = this.indexAt(own.text, this.left);
+      const col = key === 'WordRight' ? wordStarts(own.text).find((w) => w >= seen) ?? seen : lineMove(key, own.text, 0);
+      this.cursor = { zone: 'text', id: c.id, col };
+      this.showColumn();
+      return;
     }
     if (c.zone === 'text' && c.hex && key !== 'Up' && key !== 'Down' && key !== 'Insert' && key !== 'Escape') {
       this.moveHex(key);
@@ -1800,6 +1838,14 @@ export class EditSession {
         if (c.zone === 'cmd') c.col = this.command.length;
         else if (line && c.zone === 'text') c.col = line.text.trimEnd().length;
         break;
+      case 'WordLeft':
+      case 'WordRight':
+      case 'LineStart':
+      case 'LineEnd': {
+        const text = c.zone === 'cmd' ? this.command : c.zone === 'text' ? line?.text ?? '' : undefined;
+        if (text !== undefined) c.col = lineMove(key, text, c.col);
+        break;
+      }
       case 'Insert': this.insertMode = !this.insertMode; break;
       case 'Tab': this.tab(); break;
       case 'BackTab': this.backTab(); break;
@@ -1809,6 +1855,23 @@ export class EditSession {
       case 'EraseEof': this.eraseToEnd(); break;
     }
     if (this.cursor.zone === 'text') this.showColumn();
+  }
+
+  /** Ctrl+G: the first line of data; a second press right after it, the last one. */
+  private topOrBottom(): void {
+    const now = Date.now();
+    const bottom = now - this.topPressed <= DOUBLE_KEY_MS;
+    // After the bottom the next press starts again at the top.
+    this.topPressed = bottom ? -Infinity : now;
+    const lines = this.store.lines;
+    const shown = (i: number): boolean => lines[i]?.kind === 'data' && !lines[i]?.excluded;
+    let index = bottom ? lines.length - 1 : 0;
+    while (index >= 0 && index < lines.length && !shown(index)) index += bottom ? -1 : 1;
+    // Without a line to go to the view still goes to the top or the bottom.
+    this.top = bottom ? this.lastPageTop() : -1;
+    this.clampTop();
+    const line = lines[index];
+    if (line) this.show(index, 0);
   }
 
   private moveVertical(key: 'Up' | 'Down'): void {
@@ -2381,6 +2444,20 @@ export class EditSession {
       const b = Math.min(to - this.left, this.textWidth);
       if (b > a) g.restyle(i + 2, this.textCol + a, b - a, (x) => ({ ...x, reverse: true }));
     });
+  }
+}
+
+/** Where a word or line key puts the cursor in `text`, from the index `col`. */
+function lineMove(key: 'WordLeft' | 'WordRight' | 'LineStart' | 'LineEnd', text: string, col: number): number {
+  switch (key) {
+    case 'WordLeft': return previousWordStart(text, col);
+    case 'WordRight': return nextWordStart(text, col);
+    case 'LineStart': return 0;
+    // On the last character that is not blank, not after it as with End.
+    case 'LineEnd': {
+      const end = text.trimEnd().length;
+      return end ? clusterStart(text, end - 1) : 0;
+    }
   }
 }
 

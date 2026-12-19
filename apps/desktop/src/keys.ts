@@ -57,6 +57,24 @@ function terminalKey(e: KeyPress, letter: string, mac: boolean): KeyAction | und
 }
 
 /**
+ * The editor's moves with Ctrl: word by word, to the ends of the line, and to the top
+ * (twice for the bottom). On a Mac Option with Left and Right moves by words too, because
+ * macOS keeps Ctrl with the arrows for its own spaces unless that is turned off.
+ */
+function editorKey(e: KeyPress, letter: string, mac: boolean): KeyAction | undefined {
+  const arrow = e.key === 'ArrowLeft' ? 'WordLeft' : e.key === 'ArrowRight' ? 'WordRight' : undefined;
+  const wordMod = (e.ctrlKey && !e.altKey) || (mac && e.altKey && !e.ctrlKey);
+  if (arrow && wordMod && !e.metaKey) return { type: 'key', key: arrow, ...(e.shiftKey ? { shift: true } : {}) };
+  if (!e.ctrlKey || e.altKey || e.metaKey) return undefined;
+  if (letter === 'g') return { type: 'key', key: 'Top' };
+  // $ needs Shift on most layouts; the place of the key helps where `key` is still the digit.
+  if (e.key === '$' || (e.shiftKey && e.code === 'Digit4' && e.key === '4')) return { type: 'key', key: 'LineEnd' };
+  // The digit row only: Ctrl with the 0 of the keypad stays the normal text size.
+  if (e.key === '0' && e.code === 'Digit0') return { type: 'key', key: 'LineStart' };
+  return undefined;
+}
+
+/**
  * Undefined leaves the key to the system: plain text, paste and window shortcuts.
  * `raw` is the frame's `rawKeys`.
  */
@@ -68,6 +86,8 @@ export function keyAction(e: KeyPress, mac: boolean, raw = false): KeyAction | u
     if (action || letter === 'v') return action;
   }
   if (e.ctrlKey && !e.altKey && !e.metaKey && letter === 'e') return { type: 'key', key: 'EraseEof' };
+  const editor = raw ? undefined : editorKey(e, letter, mac);
+  if (editor) return editor;
   // Enter with Option or Ctrl would otherwise put a line break into the text.
   if (e.key === 'Enter') return { type: 'key', key: 'Enter', ...(e.shiftKey ? { shift: true } : {}) };
   // AltGr reports Ctrl+Alt on Windows and types a character, so Alt rules a shortcut out.
@@ -76,7 +96,7 @@ export function keyAction(e: KeyPress, mac: boolean, raw = false): KeyAction | u
   // Ctrl+C, X and V work on a Mac too, for hands that are used to other systems.
   if (mac && e.ctrlKey && !e.metaKey && !e.altKey) {
     if (letter === 'v') return { type: 'pasteClipboard' };
-    if (letter === 'c' || letter === 'x') return shortcut(e, letter);
+    if (letter === 'c' || letter === 'x' || letter === 'z') return shortcut(e, letter);
   }
   if (e.ctrlKey || e.metaKey || e.altKey) return undefined;
 

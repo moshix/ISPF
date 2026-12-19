@@ -49,7 +49,13 @@ export interface ScreenFrame {
 export type NamedKey =
   | 'Enter' | 'Tab' | 'BackTab' | 'Escape' | 'Backspace' | 'Delete' | 'Insert'
   | 'Home' | 'End' | 'PageUp' | 'PageDown' | 'Up' | 'Down' | 'Left' | 'Right'
-  | 'EraseEof';
+  | 'EraseEof'
+  /** Ctrl with Left or Right: to the start of the previous or the next word of the line. */
+  | 'WordLeft' | 'WordRight'
+  /** Ctrl+0 and Ctrl+$: to the first or the last character of the line. */
+  | 'LineStart' | 'LineEnd'
+  /** Ctrl+G: to the first line of data; pressed twice quickly, to the last one. */
+  | 'Top';
 
 export type InputEvent =
   | { readonly type: 'text'; readonly text: string }

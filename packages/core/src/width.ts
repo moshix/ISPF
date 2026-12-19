@@ -329,6 +329,40 @@ export function clusterEnd(text: string, index: number): number {
   return index === start ? index : end;
 }
 
+// ------------------------------------------------------------------ words
+
+/** 0 for a blank, 1 for a letter, digit or underscore, 2 for any other character. */
+function wordClass(cluster: string): 0 | 1 | 2 {
+  if (/^\s/u.test(cluster)) return 0;
+  return /^[\p{L}\p{N}\p{M}_]/u.test(cluster) ? 1 : 2;
+}
+
+/**
+ * Indexes where the words of the text start. A word is a run of letters and digits, or a
+ * run of other characters that are not blank, so `a.b(c)` has the words a . b ( c ).
+ */
+export function wordStarts(text: string): number[] {
+  const starts: number[] = [];
+  let previous = 0;
+  // Whole clusters, so that an accent or a joined emoji never starts a word of its own.
+  eachSpan(text, (start, end) => {
+    const kind = wordClass(text.slice(start, end));
+    if (kind && kind !== previous) starts.push(start);
+    previous = kind;
+  });
+  return starts;
+}
+
+/** Start of the next word after `index`; after the last word, the end of the text without trailing blanks. */
+export function nextWordStart(text: string, index: number): number {
+  return wordStarts(text).find((s) => s > index) ?? Math.max(index, text.trimEnd().length);
+}
+
+/** Start of the word before `index`, or of the word that `index` is inside; 0 when there is none. */
+export function previousWordStart(text: string, index: number): number {
+  return wordStarts(text).findLast((s) => s < index) ?? 0;
+}
+
 /**
  * The part of the text in `width` columns from column `from`, filled up with `pad`. A wide
  * character that is cut at either side leaves blanks, so the result is always `width` wide.
@@ -342,16 +376,49 @@ export function sliceColumns(text: string, from: number, width: number, pad = ' 
   // The first column can be inside a wide character or a tab: its columns in view are blanks.
   const cut = map.toColumn(first) < from;
   const start = cut ? map.cluster(first)[1] : first;
-  const lead = cut ? Math.max(0, map.toColumn(start) - from) : 0;
+  // A tab reaches over up to MAX_TAB_SIZE columns, more than a narrow slice may have.
+  const lead = cut ? Math.min(width, Math.max(0, map.toColumn(start) - from)) : 0;
   const end = Math.max(start, Math.min(text.length, map.toIndex(from + width)));
-  const shown = ' '.repeat(lead) + expandTabs(text, start, end, map);
+  // After the blanks of a cut tab or wide character, an accent that comes first must not join them.
+  const kept = lead ? afterBlank(text, start, end, map) : { shown: '', next: start };
+  const shown = ' '.repeat(lead) + kept.shown + expandTabs(text, kept.next, end, map);
   const used = lead + Math.max(0, map.toColumn(end) - map.toColumn(start));
   return shown + (end < text.length ? ' ' : pad).repeat(Math.max(0, width - used));
 }
 
+/** True when the text would become part of a blank put before it, counted as the screen counts clusters. */
+function joinsBlank(text: string): boolean {
+  // Plain characters and wide ones of fixed width never join what is before them.
+  if (text.length === 1 && ATOM[text.charCodeAt(0)]) return false;
+  let spans = 0;
+  eachSpan(` ${text}`, () => spans++);
+  return spans === 1;
+}
+
+/**
+ * The clusters from `at` on, as they can follow a blank. A tab or the edge of a cut character
+ * ends a cluster, but a blank does not: an accent there would join the blank before it and the
+ * text would lose a column. Such a cluster is drawn as its placeholder. A placeholder that would
+ * join a blank too, such as a skin tone modifier, becomes a dot filled up to its width. The next
+ * cluster can join the placeholder in the same way, as an accent after a joiner does, so this
+ * goes on until a cluster can stand as it is. `next` is where the text goes on from there.
+ */
+function afterBlank(text: string, at: number, end: number, map: ColumnMap): { shown: string; next: number } {
+  let shown = '';
+  let next = at;
+  for (;;) {
+    const cluster = text.slice(next, Math.min(map.cluster(next)[1], end));
+    if (cluster === '' || cluster === '\t' || !joinsBlank(cluster)) return { shown, next };
+    const { text: drawn, width } = glyph(cluster);
+    shown += joinsBlank(drawn) ? '.'.padEnd(width) : drawn;
+    next += cluster.length;
+  }
+}
+
 /**
  * The text from `start` to `end` with each tab replaced by the blanks it takes at its place
- * in the whole text. Without a map the text is measured from its own start.
+ * in the whole text. Without a map the text is measured from its own start. A cluster right
+ * after a tab that would join the blanks is replaced by its placeholder: see afterBlank.
  */
 export function expandTabs(text: string, start = 0, end = text.length, map = columnMap(text)): string {
   const part = text.slice(start, end);
@@ -361,6 +428,9 @@ export function expandTabs(text: string, start = 0, end = text.length, map = col
   for (let at = text.indexOf('\t', start); at >= 0 && at < end; at = text.indexOf('\t', at + 1)) {
     out += text.slice(from, at) + ' '.repeat(map.toColumn(at + 1) - map.toColumn(at));
     from = at + 1;
+    const kept = afterBlank(text, from, end, map);
+    out += kept.shown;
+    from = kept.next;
   }
   return out + text.slice(from, end);
 }

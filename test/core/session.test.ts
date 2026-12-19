@@ -19,7 +19,7 @@ describe('screen', () => {
     const s = open(['a\tb 漢 😀 é']);
     const row = s.render().lines[3]!;
     expect(row.flatMap(runCells)).toHaveLength(80);
-    expect(row.map((r) => r.text).join('')).toContain(' a»b 漢 😀 é ');
+    expect(row.map((r) => r.text).join('')).toContain(' a   b 漢 😀 é ');
     expect(texts(s)).toEqual(['a\tb 漢 😀 é']);
   });
 });

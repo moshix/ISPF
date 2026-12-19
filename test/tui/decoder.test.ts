@@ -66,13 +66,13 @@ describe('other keys', () => {
     ['\x16\x0c', [{ type: 'pasteClipboard' }, { type: 'redraw' }]],
     ['\x1b\x1b[A', [key('Up')]],
     ['\x1bOj\x1bOp', [text('*0')]],
-    // Alt+letter and unknown sequences must not type anything.
-    ['\x1bb', []],
+    // Alt+letter and unknown sequences must not type anything. Alt+B and Alt+F are the word keys.
+    ['\x1ba', []],
     ['\x1b[?1;2c', []],
     ['\x1b[?2026;2$y', []],
     ['\x1b]11;rgb:0/0/0\x07x', [text('x')]],
     ['\x1bP1+r\x1b\\x', [text('x')]],
-    ['\x00\x02\x1c', []],
+    ['\x00\x02\x1f', []],
   ];
   for (const [input, expected] of cases) {
     test(JSON.stringify(input), () => expect(decode(input)).toEqual(expected));
@@ -107,6 +107,76 @@ describe('kitty protocol', () => {
   for (const [input, expected] of cases) {
     test(JSON.stringify(input), () => expect(decode(input)).toEqual(expected));
   }
+});
+
+describe('word, line and top keys of the editor', () => {
+  const cases: [string, unknown[]][] = [
+    // Ctrl and Alt with Left and Right in xterm, and with Shift for a selection.
+    ['\x1b[1;5C\x1b[1;5D', [key('WordRight'), key('WordLeft')]],
+    ['\x1b[1;3C\x1b[1;3D', [key('WordRight'), key('WordLeft')]],
+    ['\x1b[1;6C\x1b[1;4D\x1b[1;7C', [key('WordRight', true), key('WordLeft', true), key('WordRight')]],
+    // Up and Down stay what they are, and Shift alone keeps the plain arrows.
+    ['\x1b[1;5A\x1b[1;3B\x1b[1;2C', [key('Up'), key('Down'), key('Right', true)]],
+    // SS3 with modifiers, and rxvt that sends small letters for Ctrl with the arrows.
+    ['\x1bO5C\x1bO5D', [key('WordRight'), key('WordLeft')]],
+    ['\x1bOc\x1bOd', [key('WordRight'), key('WordLeft')]],
+    ['\x1bOa\x1bOb', [key('Up'), key('Down')]],
+    ['\x1bOC\x1bOD', [key('Right'), key('Left')]],
+    // rxvt Shift with the arrows is not a word key.
+    ['\x1b[c\x1b[d', [key('Right', true), key('Left', true)]],
+    // macOS Terminal: Option with Left and Right.
+    ['\x1bb\x1bf', [key('WordLeft'), key('WordRight')]],
+    ['\x1bbx', [key('WordLeft'), text('x')]],
+    ['\x1bB\x1bF', []],
+    // Ctrl+G, and Ctrl+4 that is Ctrl+$ in a terminal without the Kitty protocol.
+    ['\x07', [key('Top')]],
+    ['\x07\x07', [key('Top'), key('Top')]],
+    ['\x1c', [key('LineEnd')]],
+    // Kitty: Ctrl+0, Ctrl+$ with the shifted key, without it, and as its own code point.
+    ['\x1b[48;5u', [key('LineStart')]],
+    ['\x1b[52:36;6u', [key('LineEnd')]],
+    ['\x1b[52;6u', [key('LineEnd')]],
+    ['\x1b[36;5u', [key('LineEnd')]],
+    ['\x1b[52;5u', []],
+    ['\x1b[48:41;6u', []],
+    ['\x1b[103;5u', [key('Top')]],
+    // xterm modifyOtherKeys.
+    ['\x1b[27;5;48~', [key('LineStart')]],
+    ['\x1b[27;5;103~', [key('Top')]],
+  ];
+  for (const [input, expected] of cases) {
+    test(JSON.stringify(input), () => expect(decode(input)).toEqual(expected));
+  }
+
+  test('the same in every flavor of terminal', () => {
+    for (const flavor of ['xterm', 'apple', 'rxvt'] as const) {
+      expect(decode('\x1b[1;5C\x1b[1;5D\x07\x1c', flavor)).toEqual([key('WordRight'), key('WordLeft'), key('Top'), key('LineEnd')]);
+    }
+  });
+
+  test('a terminal panel gets the plain keys as before', () => {
+    const control = (letter: string): DecodedEvent => ({ type: 'control', letter });
+    const raw = (input: string): DecodedEvent[] => {
+      const d = new KeyDecoder();
+      d.raw = true;
+      return d.push(Buffer.from(input));
+    };
+    expect(raw('\x1b[1;5C\x1b[1;5D\x1b[1;3C\x1b[1;3D')).toEqual([key('Right'), key('Left'), key('Right'), key('Left')]);
+    expect(raw('\x1b[1;6C')).toEqual([key('Right', true)]);
+    expect(raw('\x1bOc\x1bOd\x1bO5C')).toEqual([key('Right'), key('Left'), key('Right')]);
+    expect(raw('\x07\x1c')).toEqual([control('g'), control('\\')]);
+    expect(raw('\x1bf')).toEqual([key('Escape'), text('f')]);
+    expect(raw('\x1b[103;5u')).toEqual([control('g')]);
+    expect(raw('\x1b[48;5u\x1b[52:36;6u\x1b[36;5u')).toEqual([]);
+  });
+
+  test('switching a decoder back from raw gives the word keys again', () => {
+    const d = new KeyDecoder();
+    d.raw = true;
+    expect(d.push(Buffer.from('\x1b[1;5C'))).toEqual([key('Right')]);
+    d.raw = false;
+    expect(d.push(Buffer.from('\x1b[1;5C'))).toEqual([key('WordRight')]);
+  });
 });
 
 describe('keys for a terminal panel', () => {

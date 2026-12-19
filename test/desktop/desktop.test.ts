@@ -34,7 +34,9 @@ describe('keys', () => {
     const undo = { type: 'edit', action: 'undo' };
     expect(keyAction(press('z', { metaKey: true }), true)).toEqual(undo);
     expect(keyAction(press('z', { ctrlKey: true }), false)).toEqual(undo);
-    expect(keyAction(press('z', { ctrlKey: true }), true)).toBeUndefined();
+    // Ctrl+Z undoes on a Mac too, like Ctrl+C, X and V.
+    expect(keyAction(press('z', { ctrlKey: true }), true)).toEqual(undo);
+    expect(keyAction(press('Z', { ctrlKey: true, shiftKey: true }), true)).toEqual({ type: 'edit', action: 'redo' });
     expect(keyAction(press('Z', { metaKey: true, shiftKey: true }), true)).toEqual({ type: 'edit', action: 'redo' });
     expect(keyAction(press('я', { code: 'KeyZ', ctrlKey: true }), false)).toEqual(undo);
     expect(['c', 'x', 'v', 'a'].map((k) => keyAction(press(k, { ctrlKey: true }), true))).toEqual([{ type: 'edit', action: 'copy' }, { type: 'edit', action: 'cut' }, { type: 'pasteClipboard' }, undefined]);
@@ -65,7 +67,63 @@ describe('keys', () => {
     const size = (key: string, code: string, shiftKey = false): unknown => keyAction(press(key, { code, shiftKey, ctrlKey: true }), false);
     for (const [key, code] of [['=', 'Equal'], ['+', 'Equal'], ['+', 'Minus'], ['+', 'NumpadAdd']] as const) expect(size(key, code)).toEqual({ type: 'zoom', zoom: 'in' });
     for (const [key, code] of [['-', 'Minus'], ['-', 'Digit6'], ['-', 'NumpadSubtract']] as const) expect(size(key, code)).toEqual({ type: 'zoom', zoom: 'out' });
-    for (const [key, code] of [['0', 'Digit0'], ['à', 'Digit0'], ['Insert', 'Numpad0']] as const) expect(size(key, code)).toEqual({ type: 'zoom', zoom: 'reset' });
+    // Ctrl+0 of the digit row goes to the start of the line; the keypad and other layouts keep the text size.
+    for (const [key, code] of [['0', 'Numpad0'], ['à', 'Digit0'], ['Insert', 'Numpad0']] as const) expect(size(key, code)).toEqual({ type: 'zoom', zoom: 'reset' });
+    expect(size('0', 'Digit0')).toEqual({ type: 'key', key: 'LineStart' });
+    expect(keyAction(press('0', { code: 'Digit0', metaKey: true }), true)).toEqual({ type: 'zoom', zoom: 'reset' });
+  });
+
+  it('sends the word, line and top keys of the editor', () => {
+    const ctrl = (key: string, mac: boolean, more: Partial<KeyPress> = {}): unknown => keyAction(press(key, { ctrlKey: true, ...more }), mac);
+    const k = (name: string, shift = false): unknown => (shift ? { type: 'key', key: name, shift } : { type: 'key', key: name });
+    for (const mac of [true, false]) {
+      expect(ctrl('ArrowLeft', mac)).toEqual(k('WordLeft'));
+      expect(ctrl('ArrowRight', mac)).toEqual(k('WordRight'));
+      expect(ctrl('ArrowRight', mac, { shiftKey: true })).toEqual(k('WordRight', true));
+      expect(ctrl('ArrowUp', mac)).toBeUndefined();
+      expect(ctrl('g', mac, { code: 'KeyG' })).toEqual(k('Top'));
+      expect(ctrl('G', mac, { code: 'KeyG', shiftKey: true })).toEqual(k('Top'));
+      expect(ctrl('п', mac, { code: 'KeyG' })).toEqual(k('Top'));
+      expect(ctrl('$', mac, { code: 'Digit4', shiftKey: true })).toEqual(k('LineEnd'));
+      // French: $ has its own key and needs no Shift.
+      expect(ctrl('$', mac, { code: 'BracketRight' })).toEqual(k('LineEnd'));
+      // Where `key` still says 4 with Shift.
+      expect(ctrl('4', mac, { code: 'Digit4', shiftKey: true })).toEqual(k('LineEnd'));
+      expect(ctrl('0', mac, { code: 'Digit0' })).toEqual(k('LineStart'));
+      // Ctrl+Alt is AltGr on Windows, and Cmd belongs to the system.
+      expect(ctrl('ArrowLeft', mac, { altKey: true })).toBeUndefined();
+      expect(ctrl('g', mac, { code: 'KeyG', altKey: true })).toBeUndefined();
+      expect(ctrl('$', mac, { code: 'Digit4', shiftKey: true, altKey: true })).toBeUndefined();
+      expect(keyAction(press('ArrowLeft', { metaKey: true }), mac)).toBeUndefined();
+      expect(keyAction(press('ArrowLeft', { ctrlKey: true, metaKey: true }), mac)).toBeUndefined();
+      // Without Ctrl the keys are what they were.
+      expect(keyAction(press('ArrowLeft'), mac)).toEqual(k('Left'));
+      expect(keyAction(press('$', { shiftKey: true, code: 'Digit4' }), mac)).toBeUndefined();
+      expect(keyAction(press('g', { code: 'KeyG' }), mac)).toBeUndefined();
+      expect(keyAction(press('0', { code: 'Digit0' }), mac)).toBeUndefined();
+    }
+    // Option with Left and Right moves by words on a Mac only.
+    expect(keyAction(press('ArrowLeft', { altKey: true }), true)).toEqual(k('WordLeft'));
+    expect(keyAction(press('ArrowRight', { altKey: true, shiftKey: true }), true)).toEqual(k('WordRight', true));
+    expect(keyAction(press('ArrowLeft', { altKey: true }), false)).toBeUndefined();
+    expect(isInputEvent({ type: 'key', key: 'WordLeft' })).toBe(true);
+    for (const key of ['WordRight', 'LineStart', 'LineEnd', 'Top']) expect(isInputEvent({ type: 'key', key })).toBe(true);
+    expect(isInputEvent({ type: 'key', key: 'Bottom' })).toBe(false);
+  });
+
+  it('leaves the editor keys to a terminal panel', () => {
+    const raw = (key: string, mac: boolean, more: Partial<KeyPress> = {}): unknown => keyAction(press(key, more), mac, true);
+    for (const mac of [true, false]) {
+      expect(raw('ArrowLeft', mac, { ctrlKey: true })).toBeUndefined();
+      expect(raw('ArrowRight', mac, { ctrlKey: true })).toBeUndefined();
+      expect(raw('g', mac, { code: 'KeyG', ctrlKey: true })).toEqual({ type: 'control', letter: 'g' });
+      expect(raw('$', mac, { code: 'Digit4', ctrlKey: true, shiftKey: true })).toBeUndefined();
+      expect(raw('ArrowLeft', mac)).toEqual({ type: 'key', key: 'Left' });
+    }
+    expect(raw('ArrowLeft', true, { altKey: true })).toBeUndefined();
+    expect(raw('0', true, { code: 'Digit0', ctrlKey: true })).toBeUndefined();
+    expect(raw('0', false, { code: 'Digit0', ctrlKey: true })).toEqual({ type: 'zoom', zoom: 'reset' });
+    expect(raw('z', true, { ctrlKey: true })).toEqual({ type: 'control', letter: 'z' });
   });
 });
 
