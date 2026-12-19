@@ -1,1 +1,1 @@
-{ "name": "@ispf/cli", "version": "0.8.0", "private": true, "type": "module", "exports": "./src/index.ts" }
+{ "name": "@ispf/cli", "version": "0.9.0", "private": true, "type": "module", "exports": "./src/index.ts" }

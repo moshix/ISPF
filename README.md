@@ -1,6 +1,6 @@
 # ISPF Editor
 
-Version 0.8
+Version 0.9
 
 An editor for ordinary files on macOS and Linux that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It needs no mainframe and no 3270 emulator.
 
@@ -31,8 +31,8 @@ Download the file for your system, or [build it](#build-it-yourself).
 
 | System | File in `bin/` | How to install |
 |---|---|---|
-| macOS, Apple silicon | `ispf-editor-0.8.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
-| macOS, Intel | `ispf-editor-0.8.0-mac-x64.dmg` | The same |
+| macOS, Apple silicon | `ispf-editor-0.9.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
+| macOS, Intel | `ispf-editor-0.9.0-mac-x64.dmg` | The same |
 | Linux, amd64 | `.deb`, `.AppImage` or `.tar.gz` | `sudo apt install ./<file>.deb`, or make the AppImage executable and start it |
 
 There are no Windows packages at the moment.
@@ -47,8 +47,8 @@ One file named `ispf`, which needs nothing else installed. Download the archive 
 
 | System | File |
 |---|---|
-| macOS, Apple silicon | `ispf-0.8.0-mac-arm64.tar.gz` |
-| Linux, amd64 | `ispf-0.8.0-linux-amd64.tar.gz` |
+| macOS, Apple silicon | `ispf-0.9.0-mac-arm64.tar.gz` |
+| Linux, amd64 | `ispf-0.9.0-linux-amd64.tar.gz` |
 
 If macOS refuses to start the downloaded file, run `xattr -d com.apple.quarantine ispf` once.
 
