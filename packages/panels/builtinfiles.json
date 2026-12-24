@@ -1,0 +1,11 @@
+{
+  "menus": ["packages/panels/panels/ISP@PRIM.panel"],
+  "programs": ["examples/rolodex/rolodex.clist"],
+  "panels": [
+    "examples/rolodex/panels/rolodel.panel",
+    "examples/rolodex/panels/roloedit.panel",
+    "examples/rolodex/panels/rololist.panel",
+    "examples/rolodex/panels/rololose.panel"
+  ],
+  "messages": ["examples/rolodex/panels/msgs/rolo00.msg"]
+}

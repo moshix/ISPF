@@ -64,15 +64,14 @@ class Driver {
 }
 
 describe('EDIT, VIEW and BROWSE in an edit session', () => {
-  it('edits another member of the library and comes back with F3, saving after the question', async () => {
+  it('edits another member of the library and comes back with F3, which saves', async () => {
     const d = new Driver();
     d.file('lib/P53/WORK/JCL/A', 'aaa\n');
     d.file('lib/P53/WORK/JCL/B', 'bbb\n');
     await d.app.openFile('P53.WORK.JCL(A)');
     expect(await d.enter('edit b')).toMatch(/EDIT .*P53\.WORK\.JCL\(B\)/);
     await d.cmd('c bbb xxx');
-    expect(await d.send(d.f(3))).toContain('CONFIRM LEAVE');
-    const back = await d.enter('s');
+    const back = await d.send(d.f(3));
     expect(back).toMatch(/EDIT .*P53\.WORK\.JCL\(A\)/);
     expect(back).toContain('B SAVED');
     expect(d.read('lib/P53/WORK/JCL/B')).toBe('xxx\n');
@@ -81,17 +80,14 @@ describe('EDIT, VIEW and BROWSE in an edit session', () => {
     expect(d.app.openFiles).toHaveLength(1);
   });
 
-  it('asks before CANCEL drops changes, and discards only after D', async () => {
+  it('CANCEL drops the changes and goes back at once', async () => {
     const d = new Driver();
     d.file('a.txt', 'aaa\n');
     d.file('b.txt', 'bbb\n');
     await d.app.openFile('a.txt');
     await d.enter('edit b.txt');
     await d.cmd('c bbb yyy');
-    expect(await d.cmd('cancel')).toContain('CONFIRM LEAVE');
-    expect(await d.send(d.f(3))).toContain('yyy');
-    await d.cmd('cancel');
-    expect(await d.enter('d')).toMatch(/EDIT .*a\.txt/);
+    expect(await d.cmd('cancel')).toMatch(/EDIT .*a\.txt/);
     expect(d.read('b.txt')).toBe('bbb\n');
   });
 
@@ -137,10 +133,12 @@ describe('EDIT, VIEW and BROWSE in an edit session', () => {
     expect(d.text).toMatch(/EDIT .*a\.txt/);
   });
 
-  it('nests deeper, and =X leaves every level, asking about each changed file', async () => {
+  it('nests deeper, and =X leaves every level, asking about each changed file with AUTOSAVE OFF', async () => {
     const d = new Driver();
     for (const n of ['a', 'b', 'c']) d.file(`${n}.txt`, `${n}${n}${n}\n`);
     await d.app.openFile('a.txt');
+    // The other files have the same profile.
+    await d.cmd('autosave off');
     await d.cmd('c aaa a1');
     await d.cmd('edit b.txt');
     await d.cmd('edit c.txt');

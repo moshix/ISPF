@@ -11,15 +11,40 @@
  * raw bytes, so any REXX value passes through unchanged.
  *
  *   editor -> helper   S name, source, args, default environment, environment...
+ *                      X the same                run it restricted, see below
  *                      G name...                 read variables for a command
+ *                      N                         list all variables for a command
  *                      R rc, name, value...      finish the command
  *                      L text                    answer to a PULL
- *   helper -> editor   C environment, command    run a host command
+ *   helper -> editor   C environment, command, N run a host command; the N says that this
+ *                                                helper knows the message N
  *                      V present, value...       answer to G (present is 1 or 0)
+ *                      A name, value...          answer to N
  *                      O text / T text           SAY and TRACE output
  *                      P                         PULL wants a line
  *                      D start code, rc, result  the program ended
  *                      E text                    Regina could not be used
+ *
+ * Restricted programs. X is for programs that a CLIST calls: they must not reach the system
+ * shell. It is a message of its own so that a helper that does not know it ends with an error.
+ * Regina itself does the refusing, with RXRESTRICTED in the call type. From its sources
+ * (3.6 and 3.9.7) and README_SAFE, these end with error 95:
+ *
+ *   - commands for its own environments: SYSTEM, COMMAND, CMD, PATH, ENVIRONMENT,
+ *     OS2ENVIRONMENT, REXX and REGINA. Our environments work as always. An environment
+ *     that nobody knows is no error 95, but it runs nothing either;
+ *   - POPEN;
+ *   - calling external functions and routines, which could be other REXX files or programs,
+ *     and RXFUNCADD and RXFUNCDEFINE, which load libraries;
+ *   - LINEOUT and CHAROUT, also to standard output, and STREAM(name, 'C', 'OPEN ...')
+ *     for WRITE and BOTH, which is also what OPEN alone means;
+ *   - setting a variable of the environment with VALUE(name, value, 'ENVIRONMENT');
+ *   - STORAGE; from later versions also FREESPACE, IMPORT and EXPORT.
+ *
+ * It is not a sandbox for files. Reading them works, and Regina forgets some old ways to
+ * change them or the process: STREAM commands WRITE, APPEND, UPDATE and CREATE without OPEN
+ * (they can create or empty a file), WRITECH and WRITELN after OPTIONS AREXX_BIFS, PUTENV,
+ * CHDIR and FORK. None of these starts a program or a shell.
  */
 #include <signal.h>
 #include <stdint.h>
@@ -67,7 +92,10 @@ static rx_ulong (APIENTRY *p_pool)(RxVar *);
 static void *(APIENTRY *p_alloc)(rx_ulong);
 static rx_ulong (APIENTRY *p_free)(void *);
 
-enum { SHV_DROP = 5, SHV_SET = 3, SHV_FETCH = 4 };
+enum { SHV_DROP = 5, SHV_SET = 3, SHV_FETCH = 4, SHV_NEXT = 6 };
+/* In the answer to SHV_NEXT: there was no further variable. */
+enum { SHV_LAST = 0x02 };
+enum { CALL_COMMAND = 0, CALL_RESTRICTED = 256 };
 enum { EXIT_SIO = 5, SIO_SAY = 1, SIO_TRACE = 2, SIO_PULL = 3, SIO_DEBUG = 4 };
 
 static int in_fd, out_fd;
@@ -176,6 +204,38 @@ static void send_variables(Message *request) {
   send_message('V', &out);
 }
 
+/* The editor refuses a message of more than 64 MB, and would stop the program. */
+#define MAX_LIST ((size_t)32 * 1024 * 1024)
+
+/* All variables of the current PROCEDURE that ISPF can use: up to 8 characters and no stem. */
+static void send_all_variables(void) {
+  Buffer out = { 0 };
+  RxVar v;
+  /* Any fetch makes Regina begin the list again, also when the last one was not read to its end. */
+  memset(&v, 0, sizeof v);
+  v.name.strptr = "RC";
+  v.name.strlength = v.namelen = 2;
+  v.code = SHV_FETCH;
+  p_pool(&v);
+  if (v.value.strptr) p_free(v.value.strptr);
+  for (;;) {
+    /* Without buffers of ours Regina allocates the name and the value. */
+    memset(&v, 0, sizeof v);
+    v.code = SHV_NEXT;
+    p_pool(&v);
+    if ((v.ret & SHV_LAST) || v.ret >= 0x08) break;
+    size_t size = v.value.strptr ? v.value.strlength : 0;
+    if (v.name.strptr && v.name.strlength <= 8 && !memchr(v.name.strptr, '.', v.name.strlength)
+        && size < MAX_LIST && out.length + size < MAX_LIST) {
+      add(&out, v.name.strptr, v.name.strlength);
+      add(&out, size ? v.value.strptr : "", size);
+    }
+    if (v.name.strptr) p_free(v.name.strptr);
+    if (v.value.strptr) p_free(v.value.strptr);
+  }
+  send_message('A', &out);
+}
+
 static void set_return(RxString *ret, const char *text, size_t length) {
   /* Regina supplies a 256-byte buffer; longer values need its own allocator. */
   if (!ret->strptr || length >= 256) ret->strptr = p_alloc((rx_ulong)length + 1);
@@ -193,11 +253,17 @@ static rx_ulong host_command(int which, RxString *command, unsigned short *flags
   Buffer out = { 0 };
   add(&out, environments[which], strlen(environments[which]));
   add(&out, command->strptr, command->strlength);
+  add(&out, "N", 1);
   send_message('C', &out);
   for (;;) {
     Message m = receive();
     if (m.type == 'G') {
       send_variables(&m);
+      free(m.data);
+      continue;
+    }
+    if (m.type == 'N') {
+      send_all_variables();
       free(m.data);
       continue;
     }
@@ -342,7 +408,7 @@ int main(int argc, char **argv) {
 
   Message m = receive();
   RxString name, source, args, initial, env;
-  if (m.type != 'S' || !next(&m, &name) || !next(&m, &source) || !next(&m, &args) || !next(&m, &initial)) exit(72);
+  if ((m.type != 'S' && m.type != 'X') || !next(&m, &name) || !next(&m, &source) || !next(&m, &args) || !next(&m, &initial)) exit(72);
   for (int i = 0; i < MAX_ENVIRONMENTS && next(&m, &env); i++) {
     environments[i] = text_of(env);
     p_subcom(environments[i], handlers[i], NULL);
@@ -353,7 +419,9 @@ int main(int argc, char **argv) {
   RxString instore[2] = { source, { 0, NULL } };
   RxString result = { 0, NULL };
   short rc = 0;
-  long status = (long)p_start(1, &args, text_of(name), instore, text_of(initial), 0 /* command */, exits, &rc, &result);
+  /* A Regina that does not know the restricted mode refuses the call type and runs nothing. */
+  long call_type = m.type == 'X' ? CALL_COMMAND | CALL_RESTRICTED : CALL_COMMAND;
+  long status = (long)p_start(1, &args, text_of(name), instore, text_of(initial), call_type, exits, &rc, &result);
 
   Buffer out = { 0 };
   char number[32];

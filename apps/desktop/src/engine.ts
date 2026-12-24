@@ -64,7 +64,7 @@ function input(event: InputEvent): void {
     changed();
     return;
   }
-  if (event.type === 'key' || event.type === 'function') mayBeep = true;
+  if (['key', 'function', 'text', 'paste', 'pasteClipboard'].includes(event.type)) mayBeep = true;
   app.handle(event);
 }
 

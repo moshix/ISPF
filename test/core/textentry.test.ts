@@ -208,6 +208,7 @@ describe('TE in the editor', () => {
     expect(texts(s)).toEqual(['a', 'kept']);
     const t = await entering(['a']);
     t.host.confirmLeave = (): boolean => true;
+    t.profile.autosave = false;
     await typeText(t, 'asked');
     await t.runKey('END');
     // The application asks about the changes; whoever goes back to editing finds the text.
@@ -219,6 +220,7 @@ describe('TE in the editor', () => {
     expect(u.isDirty()).toBe(true);
     await cmd(u, 'cancel');
     expect(texts(u)).toEqual(['a', 'here']);
+    expect([u.asked, u.closed]).toEqual([false, 'cancelled']);
   });
 
   it('Enter without text adds nothing and leaves no change', async () => {

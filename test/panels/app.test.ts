@@ -72,8 +72,6 @@ describe('application', () => {
     expect(d.text).toContain("''''''");
     await d.send(d.key('Tab'), d.key('Tab'), d.key('Down'), d.key('Right'), d.key('Right'), d.key('Right'), d.key('Right'), d.key('Right'), d.key('Right'), '//A JOB');
     await d.send(d.f(3));
-    expect(d.text).toContain('CONFIRM LEAVE');
-    await d.enter('s');
     expect(d.text).toContain('EDIT - ENTRY PANEL');
     expect(d.text).toContain('TEST SAVED');
     expect(readFileSync(join(d.dir, 'lib/P53/WORK/JCL/TEST'), 'utf8')).toBe('//A JOB\n');
@@ -151,8 +149,6 @@ describe('application', () => {
     await d.enter('c abc xyz');
     await d.send(d.key('Home'), d.key('Home'));
     await d.enter('=3.4');
-    expect(d.text).toContain('CONFIRM LEAVE');
-    await d.enter('s');
     expect(d.text).toContain('DATA SET LIST UTILITY');
     expect(readFileSync(join(d.dir, 'f.txt'), 'utf8')).toBe('xyz\n');
     await d.enter('=x');
@@ -213,7 +209,8 @@ describe('application', () => {
 
   it.skipIf(!existsSync(helper))('runs a macro with SAY and PULL, and Escape stops a loop', async () => {
     const d = new Driver();
-    const macros = d.state.settings.macroFolders[0]!;
+    const macros = join(d.dir, 'macros');
+    d.state.settings.macroFolders = [macros];
     mkdirSync(macros, { recursive: true });
     writeFileSync(join(macros, 'ask.rexx'), "/* REXX */\n'ISREDIT MACRO'\nsay 'Name?'\nparse pull n\nsay 'Hi' n\n");
     writeFileSync(join(macros, 'loop.rexx'), "/* REXX */\n'ISREDIT MACRO'\ndo forever; end\n");
@@ -282,7 +279,6 @@ describe('application', () => {
     chmodSync(join(d.dir, 'state'), 0o500);
     await d.enter('c abc xyz');
     await d.send(d.f(3));
-    await d.send('s', d.key('Enter'));
     chmodSync(join(d.dir, 'state'), 0o700);
     expect(d.text).toContain('F.TXT SAVED');
     expect(readFileSync(join(d.dir, 'f.txt'), 'utf8')).toBe('xyz\n');
@@ -419,7 +415,8 @@ describe('application', () => {
 
   it.skipIf(!existsSync(helper))('handles type-ahead, blanks, SAY floods and loops in initial macros', async () => {
     const d = new Driver();
-    const macros = d.state.settings.macroFolders[0]!;
+    const macros = join(d.dir, 'macros');
+    d.state.settings.macroFolders = [macros];
     mkdirSync(macros, { recursive: true });
     writeFileSync(join(macros, 'ask.rexx'), "/* REXX */\n'ISREDIT MACRO'\nparse pull n\nsay '['n']'\n");
     writeFileSync(join(macros, 'flood.rexx'), "/* REXX */\n'ISREDIT MACRO'\ndo i = 1 to 200000; say i; end\n");

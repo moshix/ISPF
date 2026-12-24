@@ -1,4 +1,4 @@
-import type { InputEvent, Message, ScreenFrame } from '@ispf/core';
+import type { InputEvent, Message, Position, ScreenFrame } from '@ispf/core';
 import { note, type FormScreen, type Navigator, type Screen } from './screen.ts';
 import { ShellScreen, type ShellOptions } from './shellscreen.ts';
 
@@ -23,6 +23,8 @@ export class CommandScreen implements Screen {
   private shown = -1;
   /** First output row of the last screen. */
   private outputRow = 0;
+  /** Only the first rows of the form are drawn above the output, so the form cannot scroll. */
+  private squeezed = false;
   /** The mouse button went down in the output, so dragging belongs to it. */
   private selecting = false;
 
@@ -41,6 +43,23 @@ export class CommandScreen implements Screen {
 
   get running(): boolean {
     return this.output?.running ?? false;
+  }
+
+  get ownsKeys(): boolean {
+    return this.running;
+  }
+
+  /** The keys and the cursor belong to a running command. */
+  get spot(): string | undefined {
+    return this.running ? undefined : this.form.spot;
+  }
+
+  nudge(rows: number, from: number): boolean {
+    return this.form.nudge(rows, from, !this.squeezed);
+  }
+
+  tabFrom(at: Position, back: boolean): boolean {
+    return this.form.tabFrom(at, back);
   }
 
   selectedText(): string {
@@ -85,10 +104,12 @@ export class CommandScreen implements Screen {
     }
     const whole = this.form.render(rows, cols);
     this.outputRow = rows;
+    this.squeezed = false;
     if (!output) return whole;
     // In a narrow window the text of the form needs more rows, and the output starts below them.
     const full = this.form.height + 1;
     const low = rows < LOW_SCREEN || full > rows / 2;
+    this.squeezed = low;
     this.outputRow = low ? Math.max(LEAST_FORM, Math.min(LOW_FORM, rows - LEAST_OUTPUT)) : full;
     const frame = low ? this.form.render(this.outputRow, cols, false) : whole;
     const below = output.render(rows - this.outputRow, cols);

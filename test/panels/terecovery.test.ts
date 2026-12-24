@@ -120,6 +120,18 @@ describe('text typed for TE', () => {
     expect(readFileSync(f, 'utf8')).toBe('first\nlast\n');
   });
 
+  it('is saved by =X from the tutorial', async () => {
+    const d = new Driver();
+    const f = join(d.dir, 'r.txt');
+    writeFileSync(f, 'first\nlast\n');
+    await d.entering(f);
+    await d.send('typed text', { type: 'function', number: 1 });
+    expect(d.text).toContain('TUTORIAL');
+    await d.send('=2', d.key('Enter'));
+    expect(d.text).toContain('EDIT - ENTRY PANEL');
+    expect(readFileSync(f, 'utf8')).toBe('first\ntyped text\nlast\n');
+  });
+
   it('counts as a change when leaving', async () => {
     const d = new Driver();
     const f = join(d.dir, 'r.txt');
@@ -129,6 +141,8 @@ describe('text typed for TE', () => {
     await d.send('x');
     expect(d.app.hasUnsavedChanges()).toBe(true);
     await d.send({ type: 'function', number: 3 });
-    expect(d.text).toContain('CONFIRM LEAVE');
+    // AUTOSAVE ON saves it.
+    expect(d.app.hasUnsavedChanges()).toBe(false);
+    expect(readFileSync(f, 'utf8')).toContain('x');
   });
 });

@@ -1,6 +1,6 @@
-import { Grid, LongText, columnMap, keepStart, messageText, messageWidth, runCells, sliceColumns, textColumns, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { Grid, LongText, columnMap, keepStart, messageText, messageWidth, runCells, sliceColumns, textColumns, type InputEvent, type Message, type Position, type ScreenFrame } from '@ispf/core';
 import type { DialogResult, LaidField, PanelLayout, PanelRun, PopupPlace } from '@ispf/macro';
-import { TextField, type Navigator, type Screen } from './screen.ts';
+import { TextField, nextField, type Navigator, type Screen } from './screen.ts';
 
 export interface PanelOptions {
   /** The pad character of the settings, for PAD(USER). */
@@ -134,7 +134,7 @@ export class PanelScreen implements Screen {
       const value = hidden ? '' : own.value;
       // PADC pads only a blank field; PAD fills every position after the value.
       const pad = f.attr.padc && value.trim() ? ' ' : (f.attr.pad ?? this.options.pad());
-      inner.put(row, col, sliceColumns(value, f.index === this.active ? shift : 0, f.width, pad), { fg: f.attr.fg, input: true });
+      inner.put(row, col, sliceColumns(value, f.index === this.active ? shift : 0, f.width, pad), { fg: f.attr.fg, input: true, underline: true });
     }
     this.drawMessage(inner);
     this.drawSigns(inner);
@@ -170,7 +170,7 @@ export class PanelScreen implements Screen {
     frame.lines.forEach((runs, r) => {
       let c = 0;
       for (const run of runs) {
-        g.put(row + r, col + c, run.text, { fg: run.fg, ...(run.input ? { input: true } : {}), ...(run.reverse ? { reverse: true } : {}) });
+        g.put(row + r, col + c, run.text, { fg: run.fg, ...(run.input ? { input: true } : {}), ...(run.reverse ? { reverse: true } : {}), ...(run.underline ? { underline: true } : {}) });
         c += runCells(run).length;
       }
     });
@@ -226,6 +226,33 @@ export class PanelScreen implements Screen {
     this.follow = false;
   }
 
+  get spot(): string {
+    return `${this.active} ${this.inputs.get(this.active)?.cursor ?? 0} ${this.top} ${this.left}`;
+  }
+
+  tabFrom(at: Position, back: boolean): boolean {
+    const { lastBox: box } = this;
+    const inputs = this.shown.fields.filter((f) => f.attr.kind === 'input');
+    const next = nextField(inputs, { row: at.row - box.top + this.top, col: at.col - box.left + this.left }, back);
+    if (!next) return false;
+    this.active = next.index;
+    const input = this.inputs.get(next.index);
+    if (input) input.cursor = 0;
+    this.follow = true;
+    return true;
+  }
+
+  nudge(rows: number, from: number): boolean {
+    const { lastBox: box, top } = this;
+    this.long.hideOver(from - box.top + rows);
+    if (from !== (rows < 0 ? box.top : box.top + box.rows - 1)) return false;
+    this.top += rows;
+    this.clampView();
+    // Otherwise the next frame would go back to the active field.
+    if (this.top !== top) this.follow = false;
+    return this.top !== top;
+  }
+
   async handle(event: InputEvent): Promise<void> {
     if (this.finished) return;
     const field = this.field;
@@ -247,11 +274,12 @@ export class PanelScreen implements Screen {
       case 'wheel': this.scroll(event.lines, 0); return;
       case 'function': await this.command(this.nav.keyCommand(event.number)); return;
       case 'key':
-        this.follow = true;
-        if (event.key === 'Enter') { await this.enter(); return; }
+        if (event.key === 'Enter') { this.follow = true; await this.enter(); return; }
         if (event.key === 'Insert') { this.insertMode = !this.insertMode; return; }
         if (event.key === 'PageUp' || event.key === 'PageDown') { this.scroll((event.key === 'PageUp' ? -1 : 1) * Math.max(1, this.view.rows - 1), 0); return; }
         if (event.key === 'Escape') return;
+        // The other keys move the cursor or change its field, so that field must be seen.
+        this.follow = true;
         if (input && ['Backspace', 'Delete', 'EraseEof'].includes(event.key)) this.touched.add(this.active);
         if (!input?.key(event.key)) this.moveField(event.key);
     }
@@ -329,24 +357,15 @@ export class PanelScreen implements Screen {
   private moveField(key: string): void {
     const inputs = this.shown.fields.filter((f) => f.attr.kind === 'input');
     const i = inputs.findIndex((f) => f.index === this.active);
-    const here = inputs[i];
-    if (!here) return;
+    if (i < 0) return;
     const n = inputs.length;
     let next: LaidField | undefined;
-    if (key === 'Tab' || key === 'Right') next = inputs[(i + 1) % n];
-    else if (key === 'BackTab' || key === 'Left') next = inputs[(i + n - 1) % n];
-    else if (key === 'Up' || key === 'Down') {
-      const col = here.col + (this.inputs.get(here.index)?.column ?? 0);
-      const rows = inputs.map((f) => f.row).filter((r) => (key === 'Down' ? r > here.row : r < here.row));
-      if (!rows.length) return;
-      const row = key === 'Down' ? Math.min(...rows) : Math.max(...rows);
-      next = inputs.filter((f) => f.row === row).sort((a, b) => distance(a, col) - distance(b, col))[0];
-    } else return;
+    // The arrows move over the screen and not from field to field: see FreeCursor.
+    if (key === 'Tab') next = inputs[(i + 1) % n];
+    else if (key === 'BackTab') next = inputs[(i + n - 1) % n];
     if (!next) return;
     this.active = next.index;
     const input = this.inputs.get(next.index);
-    if (input) input.cursor = key === 'Left' ? input.value.length : 0;
+    if (input) input.cursor = 0;
   }
 }
-
-const distance = (f: LaidField, col: number): number => (col < f.col ? f.col - col : Math.max(0, col - f.col - f.width + 1));

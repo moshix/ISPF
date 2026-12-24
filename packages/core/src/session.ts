@@ -36,6 +36,8 @@ export interface EditHost {
    * Throws CommandError when it cannot, and the file then stays. Without it MOVE is refused.
    */
   deleteText?(name: string, lines: readonly string[], session: EditSession): Promise<void>;
+  /** Throws CommandError when this session must not MOVE the file. The deletion itself can come much later, with a SAVE of the user. */
+  checkMove?(name: string, session: EditSession): Promise<void>;
   clipboardWrite(name: string, lines: readonly string[]): Promise<void>;
   clipboardRead(name: string): Promise<readonly string[] | undefined>;
   clipboardList(): readonly string[];
@@ -243,7 +245,7 @@ export class EditSession {
   macroLevel = 0;
   readonly macroLabels = new Map<string, number>();
   closed: 'saved' | 'unchanged' | 'cancelled' | undefined;
-  /** END or CANCEL was entered, and the application asks the user about the changes. */
+  /** END was entered with AUTOSAVE OFF, and the application asks the user about the changes. */
   asked = false;
   anchor: { id: number; col: number } | undefined;
   language: HiliteLanguage = 'DEFAULT';
@@ -1714,6 +1716,12 @@ export class EditSession {
 
   // ---------------------------------------------------------- cursor keys
 
+  /** Changes whenever the cursor moves or the view scrolls. */
+  get spot(): string {
+    const { cursor, top, left, te } = this;
+    return JSON.stringify([cursor, top, left, te && [te.index, te.spot, te.skip]]);
+  }
+
   private screenPosition(): { row: number; col: number } {
     const c = this.cursor;
     if (c.zone === 'cmd') return { row: 1, col: this.commandLine.col + columnMap(this.command).toColumn(c.col) - this.commandShift };
@@ -1730,6 +1738,27 @@ export class EditSession {
     const i = this.layout.findIndex((r) => (r.type === 'line' || r.type === 'top' || r.type === 'bottom' || r.type === 'excluded') && this.idAt(r) === c.id);
     if (i < 0) return { row: 1, col: this.commandLine.col };
     return { row: i + 2, col: c.zone === 'lc' ? 1 + c.col : this.textCol + columnMap(this.cursorText).toColumn(c.col) - this.left };
+  }
+
+  /**
+   * Where the cursor is on the screen. `textless` tells that its row, such as BOTTOM OF DATA, takes
+   * the cursor only in the line command area, whatever column it came from.
+   */
+  get cursorPlace(): { row: number; col: number; textless: boolean } {
+    const at = this.screenPosition();
+    return { ...at, textless: ['top', 'bottom', 'excluded'].includes(this.layout[at.row - 2]?.type ?? '') };
+  }
+
+  /** Scrolls by one line when the cursor leaves the first or the last row. False when it does not. */
+  nudge(rows: number, from: number): boolean {
+    this.layout = this.buildLayout();
+    const down = rows > 0;
+    const last = this.layout.at(-1)?.type;
+    if (this.te || from !== (down ? this.rows - 1 : 2 + (this.showCols ? 1 : 0))) return false;
+    if (down ? last === 'empty' || last === 'bottom' : this.top <= -1) return false;
+    this.top = this.step(this.top, down ? 1 : -1);
+    this.layout = this.buildLayout();
+    return true;
   }
 
   /** Moves the cursor to the field nearest to a screen position. */

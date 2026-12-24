@@ -48,7 +48,7 @@ export interface Question {
 
 /** The question before a window closes, or undefined when nothing can be lost. No answer counts as busy. */
 export function closeQuestion(work: Work | undefined): Question | undefined {
-  const kept = 'If RECOVERY is on, the changes are kept and offered again when you next edit the file.';
+  const kept = 'If RECOVERY is on, changes in files are kept and offered again when you next edit the file. Changes in ISPF tables that are not saved are lost.';
   const also = work?.running ? ' A command is still running in this window, and closing ends it.' : '';
   if (work?.unsaved) return { message: 'This window has unsaved changes.', detail: kept + also, button: 'Close Without Saving' };
   if (!work || work.busy) return { message: 'The editor is busy and may have unsaved changes.', detail: kept + also, button: 'Close Without Saving' };

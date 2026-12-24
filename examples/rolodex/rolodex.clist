@@ -1,0 +1,143 @@
+PROC 0
+/*********************************************************************/
+/* ROLODEX - example dialog in CLIST: an address book in an ISPF     */
+/* table. It lists the cards, and creates, shows, edits and deletes  */
+/* them. Panels: ROLOLIST, ROLOEDIT, ROLODEL, ROLOLOSE.              */
+/* Messages: ROLO001 to ROLO009.                                     */
+/*                                                                   */
+/* What the user typed stays in dialog variables, which panels and   */
+/* table services use by name. It is not used as &VAR here, because  */
+/* a CLIST would then look for variables in a name such as "A & B".  */
+/*                                                                   */
+/* RSORT is the last name in capitals. The list is sorted by it, and  */
+/* LOCATE looks for it, so "de Vries" stands between DAY and DIXON.   */
+/*********************************************************************/
+CONTROL ASIS NOMSG
+ISPEXEC CONTROL ERRORS RETURN
+
+/* Open the table. The first run has none yet, so create it. */
+ISPEXEC TBOPEN ROLODEX WRITE
+SET &RC = &LASTCC
+IF &RC = 8 THEN DO
+  ISPEXEC TBCREATE ROLODEX KEYS(RID) +
+    NAMES(RSORT RFIRST RMIDDLE RLAST RTITLE RSEX RADDR1 RADDR2 RPHONE RHOURS) WRITE
+  SET &RC = &LASTCC
+END
+IF &RC > 4 THEN DO
+  ISPEXEC SETMSG MSG(ROLO006)
+  EXIT CODE(12)
+END
+ISPEXEC TBSORT ROLODEX FIELDS(RSORT,C,A,RFIRST,C,A)
+
+SET &TOPROW = 0
+SET &DONE = N
+DO WHILE &DONE = N
+  /* Show the list where it was before. */
+  SET &SEL =
+  SET &ZCMD =
+  ISPEXEC TBTOP ROLODEX
+  ISPEXEC TBSKIP ROLODEX NUMBER(&TOPROW)
+  ISPEXEC TBDISPL ROLODEX PANEL(ROLOLIST)
+  SET &RC = &LASTCC
+  SET &TOPROW = &ZTDTOP
+  SET &ACT = NONE
+  IF &RC >= 8 THEN SET &DONE = Y
+  ELSE IF &ZTDSELS > 0 THEN SET &ACT = &SEL
+  ELSE IF &VERB = ADD THEN SET &ACT = A
+  ELSE IF &VERB = LOCATE THEN DO
+    /* The first card with this last name or a later one. &NRSTR keeps an ampersand in it. */
+    /* Blanks before the name do not belong to it. */
+    DO WHILE &SYSINDEX(&STR( ),&NRSTR(&LARG)) = 1
+      SET &LARG = &SUBSTR(2:&LENGTH(&NRSTR(&LARG)),&NRSTR(&LARG))
+    END
+    ISPEXEC TBTOP ROLODEX
+    ISPEXEC TBVCLEAR ROLODEX
+    SET &RSORT = &NRSTR(&LARG)
+    ISPEXEC TBSCAN ROLODEX ARGLIST(RSORT) CONDLIST(GE) POSITION(ROWNO)
+    IF &LASTCC = 0 THEN SET &TOPROW = &ROWNO
+    ELSE ISPEXEC SETMSG MSG(ROLO005)
+  END
+
+  /* One pass for each selected row. */
+  DO WHILE &ACT ^= NONE
+    /* The other panels must not make the list forget its selected rows. */
+    ISPEXEC CONTROL DISPLAY SAVE
+    IF &ACT = D THEN DO
+      ISPEXEC DISPLAY PANEL(ROLODEL)
+      IF &LASTCC = 0 THEN DO
+        ISPEXEC TBDELETE ROLODEX
+        SET &RC = &LASTCC
+        IF &RC = 0 THEN DO
+          ISPEXEC TBSAVE ROLODEX
+          SET &RC = &LASTCC
+        END
+        IF &RC = 0 THEN ISPEXEC SETMSG MSG(ROLO003)
+        ELSE ISPEXEC SETMSG MSG(ROLO004)
+      END
+    END
+    ELSE DO
+      /* A new card starts empty. */
+      IF &ACT = A THEN DO
+        ISPEXEC TBVCLEAR ROLODEX
+        SET &RID =
+      END
+      /* ROLOEDIT keeps the old values when FIRST is Y, and tells in CHANGED if they differ. */
+      SET &FIRST = Y
+      SET &STATE = OPEN
+      DO WHILE &STATE = OPEN
+        ISPEXEC DISPLAY PANEL(ROLOEDIT)
+        SET &RC = &LASTCC
+        IF &RC = 0 THEN SET &STATE = SAVE
+        ELSE IF &RC > 8 THEN SET &STATE = LEAVE
+        ELSE IF &CHANGED = N THEN SET &STATE = LEAVE
+        ELSE DO
+          /* END with changes: Enter drops them, and END goes back to the card. */
+          ISPEXEC DISPLAY PANEL(ROLOLOSE)
+          IF &LASTCC = 0 THEN SET &STATE = LEAVE
+        END
+      END
+      IF &STATE = SAVE THEN DO
+        IF &ACT = A THEN DO
+          /* The next free number is the key, so two people can have one name. */
+          ISPEXEC TBQUERY ROLODEX ROWNUM(RID)
+          DO UNTIL &RC ^= 8
+            SET &RID = &RID + 1
+            ISPEXEC TBADD ROLODEX
+            SET &RC = &LASTCC
+          END
+          IF &RC = 0 THEN ISPEXEC SETMSG MSG(ROLO001)
+        END
+        ELSE DO
+          ISPEXEC TBPUT ROLODEX
+          SET &RC = &LASTCC
+          IF &RC = 0 THEN ISPEXEC SETMSG MSG(ROLO002)
+        END
+        /* Save after every card, so that nothing is lost later. */
+        IF &RC = 0 THEN DO
+          ISPEXEC TBSAVE ROLODEX
+          SET &RC = &LASTCC
+        END
+        IF &RC > 0 THEN ISPEXEC SETMSG MSG(ROLO004)
+      END
+    END
+    ISPEXEC CONTROL DISPLAY RESTORE
+    /* The next selected row, if there is one. */
+    SET &ACT = NONE
+    IF &ZTDSELS > 1 THEN DO
+      /* What was typed as a command on the card is no command for the list. */
+      SET &ZCMD =
+      ISPEXEC TBDISPL ROLODEX
+      /* ZTDSELS is 0 when another screen deleted the other selected cards. */
+      IF &LASTCC < 8 AND &ZTDSELS > 0 THEN SET &ACT = &SEL
+    END
+  END
+  ISPEXEC TBSORT ROLODEX FIELDS(RSORT,C,A,RFIRST,C,A)
+END
+
+/* TBCLOSE saves once more. When that fails, the user must know it. */
+ISPEXEC TBCLOSE ROLODEX
+IF &LASTCC > 0 THEN DO
+  ISPEXEC SETMSG MSG(ROLO004)
+  EXIT CODE(12)
+END
+EXIT CODE(0)

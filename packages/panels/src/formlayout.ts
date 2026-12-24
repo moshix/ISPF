@@ -4,7 +4,7 @@ import { clusterEnd, columnMap, keepStart, textColumns, wrapLine, type Color } f
  * A row of a fill-in panel.
  *
  * A text can have markup: `«name____»` is an input field as wide as its markup;
- * `«name:green__»` sets a color. `[[text]]` is emphasized. A `plain` text is shown as it
+ * `«name:green__»` sets a color. `[[text]]` is emphasized, and `[[red:text]]` has a color. A `plain` text is shown as it
  * is: use it for file names and other text that may contain markup. A row with `option` is
  * one choice of a menu. An `aside` stands at the right edge of a wide window and at the
  * end of a narrow one.
@@ -15,6 +15,8 @@ export interface MenuRow {
   readonly name?: string;
   readonly text?: string;
   readonly aside?: string;
+  /** Not set: a white option, and all else blue. */
+  readonly colors?: { readonly [part in 'option' | 'name' | 'text' | 'aside']?: Color };
 }
 
 export interface FieldSpec {
@@ -65,6 +67,8 @@ const SHORT_LABEL = 10;
 const ASIDE_COL = 62;
 const ASIDE_WIDTH = 20;
 
+const MARKED = /^(white|red|blue|green|pink|yellow|turquoise):/;
+
 const sum = (numbers: readonly number[]): number => numbers.reduce((a, b) => a + b, 0);
 const widthOf = (part: Part): number => (isField(part) ? part.width : textColumns(part.text));
 const indentOf = (parts: readonly Part[]): number => {
@@ -76,7 +80,11 @@ function parseRow(line: string): Part[] {
   return line.split(/(«[^»]*»|\[\[.*?\]\]|===>)/).filter(Boolean).map((part): Part => {
     const field = /^«(\w+?)(?::(\w+?))?_*»$/.exec(part);
     if (field) return { id: field[1]!, width: part.length, fg: (field[2] as Color | undefined) ?? 'red' };
-    if (part.startsWith('[[')) return { text: part.slice(2, -2), fg: 'white' };
+    if (part.startsWith('[[')) {
+      const text = part.slice(2, -2);
+      const color = MARKED.exec(text)?.[1] as Color | undefined;
+      return { text: color ? text.slice(color.length + 1) : text, fg: color ?? 'white' };
+    }
     return { text: part, fg: part === '===>' ? 'white' : 'blue' };
   });
 }
@@ -211,39 +219,64 @@ function placeFields(flow: Flow, parts: readonly Part[]): void {
 }
 const isPiece = (part: Part): part is Piece => !isField(part);
 
+/** Column of the information at the right of a menu, or undefined when it goes below the menu. */
+function asideColumn(rows: readonly FormRow[], cols: number): number | undefined {
+  const widest = rows.reduce((most, r) => (typeof r === 'object' && 'aside' in r && r.aside ? Math.max(most, textColumns(r.aside)) : most), 0);
+  // More than half of the window would leave no room for the options.
+  if (cols < USUAL_COLS || widest > cols / 2) return undefined;
+  return Math.min(Math.max(ASIDE_COL, cols - ASIDE_WIDTH), cols - widest);
+}
+
 /** The columns of a menu: wide as in ISPF, or with shorter gaps where the texts need the room. */
-function placeMenu(flow: Flow, rows: readonly MenuRow[], short: boolean): void {
+function placeMenu(flow: Flow, rows: readonly MenuRow[], short: boolean, asideCol: number | undefined): void {
   const { cols } = flow;
   const options = rows.filter((r) => r.option !== undefined);
   const name = Math.max(...options.map((r) => textColumns(r.name ?? '')));
-  const option = Math.max(...options.map((r) => r.option!.length));
-  const usual = rows.some((r) => r.aside) ? 8 : option + 6;
+  const option = Math.max(...options.map((r) => textColumns(r.option!)));
+  const usual = Math.max(rows.some((r) => r.aside) ? 8 : 0, option + 6);
   const wide = options.every((r) => usual + 14 + textColumns(r.text ?? '') < cols);
-  const [optionCol, nameCol] = wide ? [4, usual] : [1, option + 3];
-  const textCol = nameCol + Math.max(name, wide ? 11 : 0) + 3;
-  const beside = cols >= USUAL_COLS;
+  let [optionCol, nameCol] = wide ? [4, usual] : [1, option + 3];
+  let nameWidth = Math.max(name, wide ? 11 : 0);
+  // Exclusive end of a row. Two blanks stay free before the information at the right.
+  const endOf = (r: MenuRow): number => (asideCol !== undefined && r.aside ? asideCol - 2 : cols - 1);
+  // All texts start in one column, after the longest name. That can be too far, so the menu moves to
+  // the left by what is missing. When even that is not enough beside information at the right, the
+  // texts stay where they usually are, and a longer name moves the text of its own row.
+  if (wide) {
+    const missing = Math.max(0, ...options.map((r) => (r.text ? nameCol + nameWidth + 3 + textColumns(r.text) - endOf(r) : 0)));
+    if (nameCol - missing >= option + 3) {
+      nameCol -= missing;
+      optionCol = Math.max(1, Math.min(optionCol - Math.ceil(missing / 2), nameCol - option - 2));
+    } else if (asideCol !== undefined) nameWidth = 11;
+  }
+  const textCol = nameCol + nameWidth + 3;
   rows.forEach((r, i) => {
     if (i) flow.next();
-    if (beside && r.aside) { flow.col = Math.max(ASIDE_COL, cols - ASIDE_WIDTH); flow.text({ text: r.aside, fg: 'blue' }); }
+    const { colors } = r;
+    if (asideCol !== undefined && r.aside) { flow.col = asideCol; flow.text({ text: r.aside, fg: colors?.aside ?? 'blue' }); }
     if (r.option === undefined) return;
     flow.col = optionCol;
-    flow.text({ text: r.option, fg: 'white' });
+    flow.text({ text: r.option, fg: colors?.option ?? 'white' });
     flow.col = nameCol;
-    const own = keepStart(r.name ?? '', cols - nameCol - 1);
-    flow.text({ text: own, fg: 'blue' });
+    const right = endOf(r);
+    const own = keepStart(r.name ?? '', right - nameCol);
+    flow.text({ text: own, fg: colors?.name ?? 'blue' });
     const text = r.text ?? '';
+    const from = Math.max(textCol, nameCol + textColumns(own) + 3);
     // Less room than this has no place for two words.
-    const below = cols - textCol - 1 < 16;
+    const below = right - from < 16;
     if (below && short) return;
-    const at = below ? nameCol : textCol;
-    const lines = wrapLine(text, Math.max(1, cols - at - 1));
+    const at = below ? nameCol : from;
+    // The row below has no information at the right.
+    const room = (below ? cols - 1 : right) - at;
+    const lines = wrapLine(text, Math.max(1, room));
     const [first = ''] = lines;
-    const shown = short && lines.length > 1 ? [textColumns(first) + 3 <= cols - at - 1 ? `${first}...` : `${first.replace(/ \S*$/, '')}...`] : lines;
-    if (!below) { flow.col = textCol - 2; flow.text({ text: '-', fg: 'blue' }); }
+    const shown = short && lines.length > 1 ? [textColumns(first) + 3 <= room ? `${first}...` : `${keepStart(first.replace(/ \S*$/, ''), room - 3)}...`] : lines;
+    if (!below) { flow.col = from - 2; flow.text({ text: '-', fg: 'blue' }); }
     shown.forEach((line, n) => {
       if (n || below) flow.next();
       flow.col = at;
-      flow.text({ text: line, fg: 'blue' });
+      flow.text({ text: line, fg: colors?.text ?? 'blue' });
     });
   });
 }
@@ -284,6 +317,7 @@ type Saving = 'none' | 'blanks' | 'texts';
 
 function arrange(rows: readonly FormRow[], cols: number, saving: Saving): FormLayout {
   const flow = new Flow(cols);
+  const asideCol = asideColumn(rows, cols);
   let first = true;
   const start = (): void => {
     if (!first) flow.next();
@@ -296,7 +330,7 @@ function arrange(rows: readonly FormRow[], cols: number, saving: Saving): FormLa
       let end = i + 1;
       for (let next = rows[end]; typeof next === 'object' && !('plain' in next); next = rows[end]) end++;
       start();
-      placeMenu(flow, rows.slice(i, end) as MenuRow[], saving === 'texts');
+      placeMenu(flow, rows.slice(i, end) as MenuRow[], saving === 'texts', asideCol);
       i = end - 1;
       continue;
     }
@@ -343,7 +377,7 @@ function arrange(rows: readonly FormRow[], cols: number, saving: Saving): FormLa
       placeHelp(flow, texts.map((t) => dropIndent(t).filter(isPiece)), texts.map(indentOf));
     } else placeTexts(flow, texts);
   }
-  const asides = cols >= USUAL_COLS ? [] : rows.flatMap((r) => (typeof r === 'object' && 'aside' in r && r.aside ? [r.aside.replace(/ +- +/, ' - ')] : []));
+  const asides = asideCol !== undefined ? [] : rows.flatMap((r) => (typeof r === 'object' && 'aside' in r && r.aside ? [r.aside.replace(/ +- +/, ' - ')] : []));
   if (asides.length) {
     flow.next();
     if (saving === 'none') flow.next();

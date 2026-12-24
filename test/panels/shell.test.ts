@@ -34,7 +34,7 @@ class Shell {
     const nav: Navigator = {
       keyCommand: (n) => `KEY${n}`,
       command: async (text) => { this.commands.push(text); return true; },
-      back: () => void this.backs++, push: () => undefined, measuring: false, tooSmall: false, isTop: () => true,
+      back: () => void this.backs++, push: () => undefined, measuring: false, cropped: false, tooSmall: false, isTop: () => true,
     };
     this.screen = ShellScreen.start({
       command, cwd: folder, helper, env: { ...process.env, SHELL: '/bin/sh', HOME: folder, HISTFILE: '', ...env },
@@ -130,7 +130,7 @@ describe.skipIf(!usable)('shell panel', () => {
     expect((await new Shell('nonexistent-command').exit()).status).toBe('*** Return code 127');
     expect((await new Shell('true', undefined, { SHELL: '/nonexistent/sh' }).exit()).status).toContain('could not run: /nonexistent/sh: No such file');
     let status = '';
-    const nav: Navigator = { keyCommand: () => '', command: async () => true, back: () => undefined, push: () => undefined, measuring: false, tooSmall: false, isTop: () => true };
+    const nav: Navigator = { keyCommand: () => '', command: async () => true, back: () => undefined, push: () => undefined, measuring: false, cropped: false, tooSmall: false, isTop: () => true };
     ShellScreen.start({ command: 'true', cwd: folder, helper: '/nonexistent/x', env: {}, onChange: () => undefined, onExit: (r) => { status = r.status; } }, nav);
     expect(status).toBe('');
     await sleep(50);

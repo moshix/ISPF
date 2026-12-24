@@ -1,4 +1,4 @@
-import { CommandError, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { CommandError, type InputEvent, type Message, type Position, type ScreenFrame } from '@ispf/core';
 import type { StateStore } from '@ispf/files';
 import { DEFAULT_MODEL, checkKey } from './aiclient.ts';
 import { holdsKey, isAssignment, isKey, type AiStore } from './aistore.ts';
@@ -18,6 +18,9 @@ export class AiSettingsScreen implements Screen {
   get heading(): string { return this.form.heading; }
   get message(): Message | undefined { return this.form.message; }
   set message(m: Message | undefined) { this.form.message = m; }
+  get spot(): string { return this.form.spot; }
+  nudge(rows: number, from: number): boolean { return this.form.nudge(rows, from); }
+  tabFrom(at: Position, back: boolean): boolean { return this.form.tabFrom(at, back); }
   render(rows: number, cols: number): ScreenFrame { return this.form.render(rows, cols); }
   handle(event: InputEvent): Promise<void> { return this.form.handle(event); }
 

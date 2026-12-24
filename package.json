@@ -1,6 +1,6 @@
 {
   "name": "ispf-editor",
-  "version": "0.9.0",
+  "version": "1.1.0",
   "private": true,
   "description": "ISPF-style editor for local files on macOS, Linux and Windows",
   "license": "UNLICENSED",

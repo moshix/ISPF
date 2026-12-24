@@ -1,0 +1,15 @@
+)ATTR
+  @ TYPE(OUTPUT) INTENS(LOW) CAPS(OFF)
+)BODY EXPAND(\\)
+%\-\  DELETE A CARD  \-\
+%COMMAND ===>_ZCMD                                                            \ \
++
++LAST NAME  :@RLAST                         +
++FIRST NAME :@RFIRST                        +
++PHONE      :@RPHONE                        +
++
++Press%ENTER+to delete this card, or%END+to keep it.
+)INIT
+  &ZCMD = ' '
+)PROC
+)END

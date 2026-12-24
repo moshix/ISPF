@@ -1,0 +1,80 @@
+)ATTR DEFAULT(%+_)
+/* ------------------------------------------------------------------ */
+/* ISP@PRIM - the primary option menu                                 */
+/*                                                                    */
+/* MAKE YOUR OWN MENU                                                 */
+/*   1. Copy this file into a panel folder. Option 0.7 shows them     */
+/*      under PANEL FOLDERS. Keep the name: ISP@PRIM.panel            */
+/*   2. Change the copy. Your menu comes the next time that you go    */
+/*      to the main menu, for example with =                          */
+/*   With a mistake in it, you get the built-in menu and a message    */
+/*   with the line number. To get the built-in menu back for good,    */
+/*   delete or rename your copy. =X works also without an option X.   */
+/*                                                                    */
+/* AN OPTION HAS TWO LINES                                            */
+/*   One line below )BODY is what you see:                            */
+/*     %   8 +REPORTS       - Print my reports                        */
+/*   One line below &ZSEL is what it does. The option comes first,    */
+/*   in capitals, then a comma, then the action in quotes.            */
+/*                                                                    */
+/* ADD A CLIST OR REXX PROGRAM                                        */
+/*     8,'CMD(%REPORTS)'            runs REPORTS of a macro folder    */
+/*     8,'CMD(%REPORTS ALL 2026)'   the same, with parameters         */
+/*   It runs only CLIST and REXX programs, never a system command.    */
+/*                                                                    */
+/* ADD A SUBMENU                                                      */
+/*     9,'PANEL(MYMENU)'            shows the menu MYMENU             */
+/*   Copy this file as MYMENU.panel into the same folder, change it,  */
+/*   and take out the line with ZPRIM. 9.1 or =9.1 then goes right    */
+/*   to option 1 of the submenu.                                      */
+/*                                                                    */
+/* RENAME AN OPTION                                                   */
+/*   Change its name and text below )BODY. For another number or      */
+/*   letter, change it in both lines.                                 */
+/*                                                                    */
+/* REMOVE AN OPTION                                                   */
+/*   Delete both lines. Example: to leave out 7 DIALOG TEST, delete   */
+/*   the line with DIALOG TEST and the line with PGM(DTEST).          */
+/*                                                                    */
+/* ACTIONS OF THE PROGRAM ITSELF                                      */
+/*   PGM(SETTINGS) PGM(BROWSE)  PGM(EDIT)  PGM(UTILITY)               */
+/*   PGM(COMMAND)  PGM(TUTORIAL)  PGM(DTEST)  EXIT                    */
+/*                                                                    */
+/* SIGNS BELOW )BODY                                                  */
+/*   % starts white text, + starts blue text, _ starts an input       */
+/*   field, and &NAME shows a variable. Do not use these signs for    */
+/*   other things there. Texts at the right start with their own +.   */
+/*   Write no comments below )BODY: every line there is shown.        */
+/* ------------------------------------------------------------------ */
+)BODY EXPAND(\\)
+%\-\  ISPF/PDF PRIMARY OPTION MENU  \-\
+%OPTION  ===>_ZCMD                                                             +
++                                                             +USERID   - &ZUSER
+%   0 +ISPF PARMS    - Specify terminal and user parameters   +TIME     - &ZTIME
+%   1 +BROWSE        - Display source data or output listings +TERMINAL - &ZTERM
+%   2 +EDIT          - Create or change source data           +PF KEYS  - &ZKEYS
+%   3 +UTILITIES     - Perform utility functions              +VERSION  - &ZVERSION
+%   6 +COMMAND       - Enter system command, shell or REXX program
+%   7 +DIALOG TEST   - Perform dialog testing
+%   E +EXAMPLE CLIST - Rolodex application written in CLIST
+%   T +TUTORIAL      - Display information about ISPF/PDF
+%   X +EXIT          - Terminate ISPF using log and list defaults
++
++Enter%END+command to terminate ISPF.
+)INIT
+  &ZPRIM = YES                    /* This is a primary option menu    */
+  &ZCMD = ' '
+)PROC
+  &ZSEL = TRANS( TRUNC(&ZCMD,'.')
+      0,'PGM(SETTINGS)'
+      1,'PGM(BROWSE)'
+      2,'PGM(EDIT)'
+      3,'PGM(UTILITY)'
+      6,'PGM(COMMAND)'
+      7,'PGM(DTEST)'
+      E,'CMD(%ROLODEX)'
+      T,'PGM(TUTORIAL)'
+      X,EXIT
+    ' ',' '                       /* Nothing was typed                */
+      *,'?' )                     /* Anything else: Invalid option    */
+)END

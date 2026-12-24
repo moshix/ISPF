@@ -8,7 +8,7 @@ export interface Style {
   /** Input fields get a slightly lighter background, as in ISPF emulator themes. */
   readonly input?: boolean;
   readonly reverse?: boolean;
-  /** Underscored, as the line number before lines that HIDE took away. */
+  /** Underscored: the fields of panels, and the line number before lines that HIDE took away. */
   readonly underline?: boolean;
 }
 
@@ -135,9 +135,9 @@ export class Grid {
     if (chars[to] === '') chars[to] = ' ';
   }
 
-  /** Writes an input field: the value padded to the field width. */
+  /** Writes an input field: the value padded to the field width, underscored so that an empty one can be seen too. */
   field(row: number, col: number, width: number, value: string, fg: Color): void {
-    this.put(row, col, sliceColumns(value, 0, width), { fg, input: true });
+    this.put(row, col, sliceColumns(value, 0, width), { fg, input: true, underline: true });
   }
 
   restyle(row: number, col: number, length: number, change: (s: Style) => Style): void {

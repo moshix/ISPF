@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { Terminal } from '@xterm/headless';
 import { build } from 'esbuild';
+import { builtInFiles } from '../../scripts/builtinfiles.mjs';
 import { afterAll, beforeAll, describe, expect, test } from 'vitest';
 
 const usable = process.platform !== 'win32' && spawnSync('python3', ['-c', 'import pty, termios']).status === 0;
@@ -23,7 +24,7 @@ describe.skipIf(!usable)('terminal session', () => {
     writeFileSync(join(folder, 'a.txt'), `hello world\n${'line\n'.repeat(100)}`);
     await build({
       entryPoints: ['packages/cli/src/main.ts'], outfile: join(folder, 'ispf.mjs'),
-      bundle: true, platform: 'node', format: 'esm', target: 'node22', logLevel: 'error',
+      bundle: true, platform: 'node', format: 'esm', target: 'node22', logLevel: 'error', define: builtInFiles(),
     });
   });
   afterAll(() => rmSync(folder, { recursive: true, force: true }));

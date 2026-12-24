@@ -1,5 +1,11 @@
-import { Grid, LongText, clusterEnd, clusterStart, columnMap, drawCommandLine, drawTitleRow, fieldShift, isPlain, keepEnd, keepStart, messageText, messageWidth, nextWordStart, padColumns, previousWordStart, sliceColumns, textColumns, typeInto, type Color, type InputEvent, type Message, type ScreenFrame } from '@ispf/core';
+import { Grid, LongText, clusterEnd, clusterStart, columnMap, drawCommandLine, drawTitleRow, fieldShift, isPlain, keepEnd, keepStart, messageText, messageWidth, nextWordStart, padColumns, previousWordStart, sliceColumns, textColumns, typeInto, type Color, type InputEvent, type Message, type Position, type ScreenFrame } from '@ispf/core';
+import type { Calendar } from './calendar.ts';
 import { layoutForm, type FieldSpec, type FormLayout, type FormRow } from './formlayout.ts';
+
+/** Where a panel has its cursor. In a `textless` row that is a fixed column, and not the one it came from. */
+export interface CursorPlace extends Position {
+  readonly textless: boolean;
+}
 
 /** One panel on the application's stack. */
 export interface Screen {
@@ -11,6 +17,28 @@ export interface Screen {
   handle(event: InputEvent): Promise<void>;
   /** Shown once at the top right, for example after a save. */
   message: Message | undefined;
+  /**
+   * Changes whenever the panel moves its cursor or scrolls. While it is defined, the cursor can
+   * leave the fields: see FreeCursor. Not defined: the panel handles all keys itself.
+   */
+  readonly spot?: string | undefined;
+  /** Puts the cursor at any position. Only for a panel without `spot`, which moves the cursor itself. */
+  cursorTo?(at: Position): void;
+  /** Every key belongs to the panel, for example to a program that runs in it. */
+  readonly ownsKeys?: boolean;
+  /** The cursor goes up (-1) or down (1) from a row. True when the panel has scrolled under it instead. */
+  nudge?(rows: number, from: number): boolean;
+  /** True for a row that takes the cursor in every column, and not only in its fields. */
+  takesRow?(row: number): boolean;
+  /** For a panel with textless rows: its cursor, without drawing a frame. */
+  readonly cursorPlace?: CursorPlace;
+  /**
+   * Tab from a place outside of the fields. The panel goes to its next or previous field, also
+   * one that is out of view. False when it still needs the key itself.
+   */
+  tabFrom?(at: Position, back: boolean): boolean;
+  /** Enter or a function key comes next, while the cursor stands here outside of the fields: for a panel where the row of the cursor counts. */
+  pointAt?(at: Position): void;
 }
 
 /** What a panel asks of the application. */
@@ -24,6 +52,8 @@ export interface Navigator {
   isTop(screen: Screen): boolean;
   /** The frame that is being made is not shown, or not completely, so nothing in it counts as read. */
   readonly measuring: boolean;
+  /** Only the first rows of the active panel can be seen. */
+  readonly cropped: boolean;
   /** The window is smaller than the smallest frame, so only the part around the cursor is shown. */
   readonly tooSmall: boolean;
 }
@@ -39,8 +69,31 @@ export function titleLine(title: string, cols: number): string {
   return ` ${padColumns('-'.repeat(side) + text, width, '-')}`;
 }
 
-/** Draws the title row with the message in its right corner, or `sign` when there is no message. */
-export function drawTitle(g: Grid, title: string, message: Message | undefined, sign = ''): void {
+/**
+ * Draws the title row with the message in its right corner, or `sign` when there is no message.
+ * Without both, `notice` stands there as it is, but only when the whole title has room beside it.
+ * `source` gives the text for the dashes left of the title, for the columns that are free there.
+ */
+export function drawTitle(g: Grid, title: string, message: Message | undefined, sign = '', notice = '', source?: (width: number) => string): void {
+  const put = (row: string): void => {
+    g.put(0, 0, row, { fg: 'white' });
+    // At least one dash and a blank stay between the source and the title.
+    const free = (/^ (-+)  /.exec(row)?.[1]?.length ?? 0) - 2;
+    const text = free > 0 ? source?.(free) : '';
+    if (text) g.put(0, 1, `${text} `, { fg: 'white' });
+  };
+  if (notice && !message && !sign) {
+    const room = g.cols - textColumns(notice) - 1;
+    const width = textColumns(title);
+    // Dashes and two blanks at both sides of the title.
+    if (width + 8 <= room) {
+      // The title stays in the middle of the window when it can, and else goes to the middle of its room.
+      const middle = Math.floor((g.cols + width) / 2) + 3 <= room;
+      put(sliceColumns(titleLine(title, middle ? g.cols : room), 0, room, '-'));
+      g.put(0, room, ` ${notice}`, { fg: 'white' });
+      return;
+    }
+  }
   const text = message ? ` ${messageText(keepStart(message.short, messageWidth(g.cols)))} ` : sign;
   const room = g.cols - textColumns(text);
   const width = textColumns(title);
@@ -48,7 +101,7 @@ export function drawTitle(g: Grid, title: string, message: Message | undefined, 
   if (text && Math.floor((g.cols + width) / 2) + 3 > room) {
     const left = room >= 8 ? ` - ${keepStart(title, room - 5)} ` : '';
     g.put(0, 0, sliceColumns(left, 0, room, room >= 8 ? '-' : ' '), { fg: 'white' });
-  } else g.put(0, 0, titleLine(title, g.cols), { fg: 'white' });
+  } else put(titleLine(title, g.cols));
   if (text) g.put(0, room, text, { fg: 'white' });
 }
 
@@ -119,6 +172,16 @@ export interface FormSpec {
   readonly pad?: () => string;
   /** Fields that show an asterisk for each character, for passwords and keys. */
   readonly secret?: readonly string[];
+  /** Drawn into the free area of the panel. It can have commands of its own for the function keys. */
+  readonly calendar?: Calendar;
+  /** Text for the right end of the title row, as it is. A message and MORE are shown instead of it. */
+  readonly notice?: () => string | undefined;
+  /** Left of the title: where the panel comes from, in at most `width` columns. */
+  readonly source?: (width: number) => string;
+  /** Fields that take only so many characters and show no more columns, such as the short ones of a menu. */
+  readonly lengths?: Readonly<Record<string, number>>;
+  /** Fields that belong to their whole row: with the cursor anywhere in it, Enter works as in the field. */
+  readonly wholeRows?: readonly string[];
   /** Enter was pressed. `command` is the command or option field, already checked for navigation. */
   readonly submit: (form: FormScreen, command: string) => Promise<void>;
 }
@@ -155,7 +218,9 @@ export class FormScreen implements Screen {
   private layOut(rows: number, cols: number): FormLayout {
     const own = this.spec.rows;
     this.size = { rows, cols };
-    return layoutForm(typeof own === 'function' ? own(cols) : own, rows, cols);
+    const layout = layoutForm(typeof own === 'function' ? own(cols) : own, rows, cols);
+    const { lengths } = this.spec;
+    return lengths ? { ...layout, fields: layout.fields.map((f) => ({ ...f, width: Math.min(f.width, lengths[f.id] ?? f.width) })) } : layout;
   }
 
   get heading(): string {
@@ -211,7 +276,7 @@ export class FormScreen implements Screen {
     // Moves only as far as needed, so that a click does not move the rows that are in view.
     // The label is above its field in a narrow window; the field itself matters more.
     if (own && own.row >= 2) this.hiddenRows = Math.max(0, own.row - (rows - 1), Math.min(this.hiddenRows, own.top - 2));
-    drawTitle(g, this.spec.title, this.message, sign && excess ? ` ${cols < NARROW ? '' : 'MORE: '}${this.hiddenRows ? '-' : ' '}${this.hiddenRows < excess ? '+' : ' '} ` : '');
+    drawTitle(g, this.spec.title, this.message, sign && excess ? ` ${cols < NARROW ? '' : 'MORE: '}${this.hiddenRows ? '-' : ' '}${this.hiddenRows < excess ? '+' : ' '} ` : '', this.spec.notice?.(), this.spec.source);
     /** Row on the screen. The title and the command line stay; -1 is out of view. */
     const place = (row: number): number => (row < 2 ? row : row - this.hiddenRows < 2 ? -1 : row - this.hiddenRows);
     for (const t of this.layout.texts) g.put(place(t.row), t.col, t.text, { fg: t.fg });
@@ -222,16 +287,45 @@ export class FormScreen implements Screen {
       if (!input) continue;
       const shift = input.offset(f.width, f.id === this.active);
       const shown = this.spec.secret?.includes(f.id) ? '*'.repeat(textColumns(input.value)) : input.value;
-      g.put(place(f.row), f.col, sliceColumns(shown, shift, f.width, pad), { fg: f.fg, input: true });
+      g.put(place(f.row), f.col, sliceColumns(shown, shift, f.width, pad), { fg: f.fg, input: true, underline: true });
       if (f.id !== this.active) continue;
       this.shift = shift;
       cursor = { row: place(f.row), col: f.col + input.column - shift };
     }
+    // Below the fields: an empty one looks like a free area.
+    this.spec.calendar?.draw(g, Math.max(1, ...this.fields.map((f) => place(f.row))) + 1, this.nav.measuring);
     this.cursorRow = cursor.row;
     if (this.message) this.long.draw(g, this.message.long);
     return g.frame(cursor, this.spec.title, { insertMode: this.insertMode, alarm: this.message?.severity === 'error' });
   }
   private cursorRow = 1;
+
+  get spot(): string {
+    return `${this.active} ${this.inputs.get(this.active)?.cursor ?? 0} ${this.hiddenRows}`;
+  }
+
+  /** `scrolls` is false for a form of which only the first rows are drawn, with other rows below them. */
+  nudge(rows: number, from: number, scrolls = true): boolean {
+    // A field below the text of a message could not be reached with the arrows.
+    this.long.hideOver(from + rows);
+    const before = this.hiddenRows;
+    // The rows scroll between the command line and the end of the window.
+    if (scrolls && from === (rows < 0 ? 2 : this.size.rows - 1)) this.scroll(rows);
+    return this.hiddenRows !== before;
+  }
+
+  tabFrom(at: Position, back: boolean): boolean {
+    const next = nextField(this.fields, { row: at.row < 2 ? at.row : at.row + this.hiddenRows, col: at.col }, back);
+    if (next) this.focus(next.id);
+    return !!next;
+  }
+
+  pointAt(at: Position): void {
+    const row = at.row < 2 ? at.row : at.row + this.hiddenRows;
+    // In a narrow window the label is above its field.
+    const field = this.fields.find((f) => row >= f.top && row <= f.row && this.spec.wholeRows?.includes(f.id));
+    if (field) this.focus(field.id);
+  }
 
   /**
    * Scrolls a panel that is higher than the window. The cursor goes along, to the first
@@ -250,17 +344,27 @@ export class FormScreen implements Screen {
     return true;
   }
 
+  /** Types into the active field. One with a length takes only what fits, as on z/OS. */
+  private type(text: string, width: number): void {
+    const input = this.inputs.get(this.active);
+    if (!input) return;
+    const { value, cursor } = input;
+    input.insert(text, this.insertMode, width);
+    const most = this.spec.lengths?.[this.active];
+    if (most !== undefined && textColumns(input.value.trimEnd()) > most) { input.value = value; input.cursor = cursor; }
+  }
+
   async handle(event: InputEvent): Promise<void> {
     const input = this.inputs.get(this.active);
     const width = this.fields.find((f) => f.id === this.active)?.width ?? 8;
     if (event.type === 'text' || event.type === 'paste' || event.type === 'key') this.long.hideOver(this.cursorRow);
     switch (event.type) {
-      case 'text': input?.insert(event.text, this.insertMode, width); return;
+      case 'text': this.type(event.text, width); return;
       case 'paste': {
         const line = event.text.split(/\r?\n|\r/).find((l) => l.trim()) ?? '';
         // Nobody sees what is in a secret field, so a paste never mixes with it. An overlong one is still overlong here.
         if (this.spec.secret?.includes(this.active)) this.set(this.active, line.trim().slice(0, 4000));
-        else input?.insert(line, this.insertMode, width);
+        else this.type(line, width);
         return;
       }
       case 'mouse': if (event.action === 'down') this.click(event.at.row, event.at.col); return;
@@ -268,6 +372,7 @@ export class FormScreen implements Screen {
       case 'function': {
         const command = this.nav.keyCommand(event.number);
         if (command === 'HELP' && this.message && this.long.next()) return;
+        if (!this.nav.cropped && this.spec.calendar?.command(command)) return;
         if (/^(UP|DOWN)\b/.test(command) && this.scroll(command.startsWith('UP') ? 3 - this.size.rows : this.size.rows - 3)) return;
         await this.nav.command(command);
         return;
@@ -306,23 +411,24 @@ export class FormScreen implements Screen {
 
   private moveField(key: string): void {
     const i = this.fields.findIndex((f) => f.id === this.active);
-    const here = this.fields[i];
-    if (!here) return;
+    if (i < 0) return;
     const n = this.fields.length;
     let next: FieldSpec | undefined;
-    if (key === 'Tab' || key === 'Right') next = this.fields[(i + 1) % n];
-    else if (key === 'BackTab' || key === 'Left') next = this.fields[(i + n - 1) % n];
-    else {
-      const col = here.col + (this.inputs.get(here.id)?.column ?? 0);
-      const rows = this.fields.map((f) => f.row).filter((r) => (key === 'Down' ? r > here.row : r < here.row));
-      const row = key === 'Down' ? Math.min(...rows) : Math.max(...rows);
-      next = this.fields.filter((f) => f.row === row).sort((a, b) => distance(a, col) - distance(b, col))[0];
-    }
+    // The arrows move over the screen and not from field to field: see FreeCursor.
+    if (key === 'Tab') next = this.fields[(i + 1) % n];
+    else if (key === 'BackTab') next = this.fields[(i + n - 1) % n];
     if (!next) return;
     this.active = next.id;
     const input = this.inputs.get(next.id);
-    if (input) input.cursor = key === 'Left' ? input.value.length : 0;
+    if (input) input.cursor = 0;
   }
+}
+
+/** The first field after a position, or the last one before it, around the ends of the panel. */
+export function nextField<T extends Position>(fields: readonly T[], at: Position, back: boolean): T | undefined {
+  const order = (f: Position): number => f.row - at.row || f.col - at.col;
+  const sorted = [...fields].sort((a, b) => a.row - b.row || a.col - b.col);
+  return back ? sorted.findLast((f) => order(f) < 0) ?? sorted.at(-1) : sorted.find((f) => order(f) > 0) ?? sorted[0];
 }
 
 const distance = (f: FieldSpec, col: number): number => (col < f.col ? f.col - col : Math.max(0, col - f.col - f.width + 1));
@@ -394,6 +500,8 @@ export class ListScreen<T extends ListItem> implements Screen {
   /** The list has no room for all of the message, so HELP shows it. */
   private cutMessage = false;
   private cursorRow = 1;
+  /** Column of the command field on the last screen, and the first visible column of its value. */
+  private commandAt = { col: 0, shift: 0 };
 
   private constructor(private readonly spec: ListSpec<T>, private readonly nav: Navigator) {
     this.topic = spec.topic;
@@ -458,6 +566,7 @@ export class ListScreen<T extends ListItem> implements Screen {
     });
     const { col, width, scroll } = drawCommandLine(g);
     const shift = this.command.offset(width, this.row < 0);
+    this.commandAt = { col, shift };
     g.field(1, col, width, sliceColumns(this.command.value, shift, width), 'red');
     if (scroll !== undefined) g.put(1, scroll, 'PAGE', { fg: 'red' });
     const { columns, nameWidth } = this.arrange(cols);
@@ -505,14 +614,30 @@ export class ListScreen<T extends ListItem> implements Screen {
     if (this.row >= this.top + this.page) this.top = this.row - this.page + 1;
   }
 
+  get spot(): string {
+    return `${this.row} ${this.top} ${this.command.cursor}`;
+  }
+
+  nudge(rows: number, from: number): boolean {
+    this.long.hideOver(from + rows);
+    const more = rows < 0 ? from === FIRST_ROW && this.top > 0 : from === FIRST_ROW + this.page - 1 && this.top + this.page < this.items.length;
+    if (more) this.scroll(rows);
+    return more;
+  }
+
+  private click(row: number, col: number): void {
+    this.moveTo(row < FIRST_ROW ? -1 : Math.min(this.items.length - 1, this.top + row - FIRST_ROW));
+    if (row !== 1) return;
+    const { command, commandAt } = this;
+    command.cursor = Math.min(command.value.length, columnMap(command.value).toIndex(commandAt.shift + Math.max(0, col - commandAt.col)));
+  }
+
   async handle(event: InputEvent): Promise<void> {
     if (event.type === 'text' || event.type === 'paste' || event.type === 'key') this.long.hideOver(this.cursorRow);
     switch (event.type) {
       case 'text': case 'paste': this.typeText(event.text); return;
       case 'wheel': this.scroll(event.lines); return;
-      case 'mouse':
-        if (event.action === 'down') this.moveTo(event.at.row < FIRST_ROW ? -1 : Math.min(this.items.length - 1, this.top + event.at.row - FIRST_ROW));
-        return;
+      case 'mouse': if (event.action === 'down') this.click(event.at.row, event.at.col); return;
       case 'function': {
         const command = this.nav.keyCommand(event.number);
         if (command.startsWith('UP')) this.scroll(-this.page);

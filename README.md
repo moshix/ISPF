@@ -1,6 +1,6 @@
 # ISPF Editor
 
-Version 0.9
+Version 1.1
 
 An editor for ordinary files on macOS and Linux that looks and works like the ISPF editor: the same panels, line commands, primary commands and REXX edit macros. It needs no mainframe and no 3270 emulator.
 
@@ -17,7 +17,9 @@ What it has:
 - Several files at once, one above the other, with `SPLIT` and `SWAP`, and `EDIT`, `VIEW` and `BROWSE` inside an edit session.
 - Utilities: file lists with patterns such as `/Users/me/*.bash`, search across many files, and SUPERCOMPARE, which compares two files or folders and writes a patch file for `patch` or `git apply`.
 - `SUBMIT` of JCL to z/OS by FTP, with the job output shown when it is done, or to MVS 3.8 under Hercules by FTP or its card reader.
-- REXX edit macros, which can show their own ISPF panels.
+- Edit macros and programs in REXX and CLIST, which can show their own ISPF panels and keep data in ISPF tables.
+- Dialog Test (option 7): try panels, services and tables, trace a program, and stop it at breakpoints.
+- A main menu that is an ordinary panel file, so you can change it.
 - Questions to an AI about the lines you pick, with changes that go into the file only when you accept them.
 - Any language that UTF-8 can write, four color themes, and a recovery copy of your changes.
 
@@ -31,8 +33,8 @@ Download the file for your system, or [build it](#build-it-yourself).
 
 | System | File in `bin/` | How to install |
 |---|---|---|
-| macOS, Apple silicon | `ispf-editor-0.9.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
-| macOS, Intel | `ispf-editor-0.9.0-mac-x64.dmg` | The same |
+| macOS, Apple silicon | `ispf-editor-1.1.0-mac-arm64.dmg` | Open it and drag **ISPF Editor** to Applications |
+| macOS, Intel | `ispf-editor-1.1.0-mac-x64.dmg` | The same |
 | Linux, amd64 | `.deb`, `.AppImage` or `.tar.gz` | `sudo apt install ./<file>.deb`, or make the AppImage executable and start it |
 
 There are no Windows packages at the moment.
@@ -47,8 +49,8 @@ One file named `ispf`, which needs nothing else installed. Download the archive 
 
 | System | File |
 |---|---|
-| macOS, Apple silicon | `ispf-0.9.0-mac-arm64.tar.gz` |
-| Linux, amd64 | `ispf-0.9.0-linux-amd64.tar.gz` |
+| macOS, Apple silicon | `ispf-1.1.0-mac-arm64.tar.gz` |
+| Linux, amd64 | `ispf-1.1.0-linux-amd64.tar.gz` |
 
 If macOS refuses to start the downloaded file, run `xattr -d com.apple.quarantine ispf` once.
 
@@ -169,7 +171,7 @@ Type in the data area. Commands go on the command line or over the line numbers,
 | `FIND abc ALL PICKED` | Only in the picked lines. `PICKED` also works with `CHANGE`, `EXCLUDE`, `DELETE` and `FLIP` |
 | `RESET PICKED` | End only the selection of picked lines |
 | `UNDO` `REDO` | Take back a step, or do it again |
-| `SAVE` `END` `CANCEL` | Save, leave, leave without saving. The last two ask first when the file has changes |
+| `SAVE` `END` `CANCEL` | Save, save and leave, leave without saving |
 | `HI JCL` | Syntax colors, see below |
 | `PROFILE INSERT OFF` | Typing replaces text instead of inserting it; `PROFILE INSERT ON` changes it back. Kept for this file type |
 | `HEX` `CAPS` `PROFILE` | Hexadecimal, upper case, and all settings of this file type |
@@ -192,7 +194,7 @@ FIND and CHANGE also take pictures (`P'###'`), exact case (`C'Abc'`), hexadecima
 
 | Key or command | What it does |
 |---|---|
-| `F2` or `SPLIT` | Opens another screen. With the cursor in the middle, the window is divided there; near the top or bottom, each screen uses the whole window |
+| `F2` or `SPLIT` | Opens another screen. Move the cursor to any row with the arrows or a click, and the window is divided at that row; the column does not matter. From the first row it is divided at the second, and in the last row nothing happens. Up and Down take the cursor over the line into the other part. In a long file below the line, press `Home` first: Up scrolls the file to its top before it crosses. A part with fewer than 4 rows shows only the top of its screen; `F9`, or opening a panel in it, gives it the whole window |
 | `F9` or `SWAP` | Goes to the other screen. In a divided window a click does the same |
 | `SPLIT NEW` | Opens one more screen, up to 8 |
 | `SWAP LIST`, `SWAP 3` | Lists the screens, or goes to screen 3. In the list, `C` stops a command that does not react to Ctrl+C |
@@ -250,6 +252,8 @@ It works for all languages of `HILITE`, also with the colors off, and the editor
 | F7, F8 | Scroll up, down |
 | F10, F11 | Shift the view left, right by half its width. A number typed on the command line first scrolls that many columns |
 | F12 | Bring back the last command |
+| Arrows | Move the cursor to any row and column, also outside of the fields. Input fields are underlined; typing anywhere else only beeps |
+| Tab, Shift+Tab | To the next, the previous input field |
 | Ctrl+Left, Ctrl+Right | To the start of the previous, the next word of the line. On macOS also Option with the arrows, because macOS keeps Ctrl with the arrows for its spaces unless you turn that off in the keyboard settings |
 | Ctrl+0, Ctrl+$ | To the first, the last character of the line |
 | Ctrl+G | To the first line of the file; press it twice quickly for the last line |
@@ -261,13 +265,15 @@ Ctrl+0 and Ctrl+$ need a terminal that reports Ctrl with digits, such as kitty, 
 
 ### Commands and shells
 
-Option `6` runs a command of your system and shows its output on the same panel; F7 and F8 scroll it. Enter `bash` or another shell to get a live terminal there, and leave it with `exit`. `%NAME` runs a REXX program.
+Option `6` runs a command of your system and shows its output on the same panel; F7 and F8 scroll it. Enter `bash` or another shell to get a live terminal there, and leave it with `exit`. `%NAME` runs a REXX program or a CLIST.
 
 ### Screen size and colors
 
-The panels follow the size of the window, from 20 columns and 4 rows up to any size, and also in each part of a split screen. In a narrow window, lists leave out the time first, then shorten the date and then leave out the size, until the longest name fits. A single very long name is cut instead; names and the word FOLDER always stay. Descriptions go below their fields, and labels get shorter. When a panel has more rows than the window, `MORE: +` is in the title and F7 and F8 scroll. F1 shows the full text of a message. For a fixed size such as 24 by 80, change SCREEN SIZE in option 0.1. When the window is smaller than that, the panels use the size of the window.
+The panels follow the size of the window, from 20 columns and 4 rows up to any size, and also in each part of a split screen that has at least 4 rows. In a narrow window, lists leave out the time first, then shorten the date and then leave out the size, until the longest name fits. A single very long name is cut instead; names and the word FOLDER always stay. Descriptions go below their fields, and labels get shorter. When a panel has more rows than the window, `MORE: +` is in the title and F7 and F8 scroll. F1 shows the full text of a message. For a fixed size such as 24 by 80, change SCREEN SIZE in option 0.1. When the window is smaller than that, the panels use the size of the window.
 
 There are four color themes: `CLASSIC`, `GREEN`, `AMBER` and `LIGHT`. Choose one in option 0.4, or enter `THEME AMBER` on any command line.
+
+`SHOW CALENDAR` in option 0.4 puts a calendar in the free area at the right of the primary option menu and the parameter menu. `F10` goes one month back and `F11` one month forward. A window without room for it shows the menu alone.
 
 | Classic | Green |
 |---|---|
@@ -354,7 +360,7 @@ Each file has its own conversation, kept in `~/.config/ispf/context` until you e
 
 ### REXX macros
 
-A macro is a REXX program in a macro folder. Option 0.7 shows the folders. Type the macro's name on the command line to run it.
+A macro is a REXX program in `~/.rexx`, or a [CLIST](#clists) in `~/.clist`. Option 0.7 changes these folders. Type the macro's name on the command line to run it.
 
 ```rexx
 /* REXX - COUNT: how many lines contain a word */
@@ -451,7 +457,57 @@ end
 exit 0
 ```
 
-Put the macro in a macro folder and the panel in a panel folder, then enter `HELLO`. Without a name the panel says `ENTER REQUIRED FIELD`. A panel that is wider or longer than the window scrolls with F7, F8, F10 and F11. Escape stops the macro. Not available yet: table displays (`)MODEL`, `TBDISPL`), `)AREA`, `)HELP` and the `ISPEXEC EDIT`, `VIEW` and `BROWSE` services.
+Put the macro in a macro folder and the panel in a panel folder, then enter `HELLO`. Without a name the panel says `ENTER REQUIRED FIELD`. A panel that is wider or longer than the window scrolls with F7, F8, F10 and F11. Escape stops the macro. `)MODEL` and `TBDISPL` show the rows of a table. Not available yet: `)AREA`, `)HELP` and the `ISPEXEC EDIT`, `VIEW` and `BROWSE` services.
+
+### CLISTs
+
+A CLIST is a program in the command language of TSO/E. Put it in `~/.clist`, for example as `hello.clist`:
+
+```
+PROC 1 NAME
+WRITE Hello &NAME, today is &SYSDATE
+EXIT CODE(0)
+```
+
+| Where | How to start it |
+|---|---|
+| Option 6 | `%HELLO MARY` |
+| Command line of the editor | `HELLO MARY` |
+| Your own main menu | `8,'CMD(%HELLO MARY)'` |
+
+- Option 0.7 has the folders: REXX FOLDERS, CLIST FOLDERS, PANEL FOLDERS and TABLE FOLDERS, each with several folders separated by commas. The REXX folders are searched first.
+- CLISTs need no Regina. They can use `ISPEXEC` and `ISREDIT` like REXX programs.
+- A CLIST never runs a command of your system, and neither does a REXX program that a CLIST starts. An unknown command gives return code 12.
+- A CLIST that uses edit commands takes its parameters with `ISREDIT MACRO (NAME)` in place of `PROC 1 NAME`.
+- For files there are `ALLOCATE`, `FREE`, `OPENFILE`, `GETFILE`, `PUTFILE`, `CLOSFILE`, `DELETE`, `RENAME` and `LISTDS`. `DELETE` asks before it deletes. `EXEC` starts another CLIST or REXX program.
+- Escape stops a CLIST.
+
+**Option `E` is an example:** a rolodex, written as a CLIST with panels and a table. `ADD` creates a card, `S` or `E` in front of a name opens it, `D` deletes it, and `LOCATE SMITH` finds it. The program is in `examples/rolodex`; copy it to start your own.
+
+### Change the main menu
+
+The main menu is the panel `ISP@PRIM`. The first row shows which file it comes from, or `(built-in)`.
+
+1. Copy `packages/panels/panels/ISP@PRIM.panel` of this project into a panel folder. Keep the name.
+2. Change the copy. The comments at its top explain how to add a program or a submenu.
+3. Go back to the main menu.
+
+If the copy has a mistake, you get the built-in menu and a message with the line number. `=X` works also when your menu has no option for it.
+
+### Dialog Test (option 7)
+
+| Option | What it does |
+|---|---|
+| 1 FUNCTIONS | Runs a REXX program or a CLIST, or shows a selection panel |
+| 2 PANELS | Shows a panel or a message |
+| 3 VARIABLES | Shows, adds, changes and deletes variables |
+| 4 TABLES | Shows, adds, changes and deletes rows of a table |
+| 5 LOG | Shows the ISPF log, with your traces |
+| 6 DIALOG SERVICES | Runs one service, such as `VGET (X) SHARED` |
+| 7 TRACES | Writes service calls and variables to the log |
+| 8 BREAKPOINTS | Stops a program before or after a service |
+
+At a breakpoint you can use all these options, then `G` goes on and `C` cancels the program. Variables and open tables of Dialog Test end with it; it asks first when a table has changes. A trace can contain what you type into a program, so look at the log before you give it to anybody. `T` explains the details.
 
 ### Use a different REXX
 
@@ -491,12 +547,12 @@ To see the mechanism work, enter the path of the sample engine itself. It runs o
 - In `TE` the area grows while you type, and F7 and F8 scroll it.
 - `VIEW` opens a file read-only, like `BROWSE`.
 - A `;` inside quotes is text and does not separate commands.
-- `END`, `RETURN`, `=X` and `CANCEL` ask before they leave a changed file. For the ISPF behavior, with AUTOSAVE, set CONFIRM LEAVE to NO in option 0.1. Macros are never asked.
+- `END`, `RETURN` and `=X` save a changed file when its profile has `AUTOSAVE ON`, which is the default. With `AUTOSAVE OFF` they ask first; CONFIRM LEAVE in option 0.1 turns that question off. `CANCEL` drops the changes at once. Macros are never asked.
 - Files are UTF-8. Chinese, Japanese, Korean and emoji take two columns. A file that is not valid UTF-8 opens as Latin-1 and keeps its bytes. A tab shows as blanks up to the next tab stop, every 4 columns unless `TAB n` sets another size. The tab stays a tab in the file. Column numbers in `BOUNDS`, `FIND` and `CHANGE` count characters, so a tab counts as one.
 
 ## Not in this release
 
-Table displays in panels (`TBDISPL`), and the macro command `TENTER`.
+The macro command `TENTER`.
 
 ## Build it yourself
 

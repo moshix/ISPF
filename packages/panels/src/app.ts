@@ -1,10 +1,10 @@
 import { access, constants, copyFile, mkdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { userInfo } from 'node:os';
-import { basename, dirname, join, resolve, sep } from 'node:path';
-import { CommandError, MIN_COLS, MIN_ROWS, THEMES, keepEnd, keepStart, themeById, type EditSession, type Color, type InputEvent, type Message, type ScreenFrame, type Theme } from '@ispf/core';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { CommandError, MIN_COLS, MIN_ROWS, THEMES, keepEnd, keepStart, themeById, type EditSession, type Color, type InputEvent, type Message, type ScreenFrame, type Theme, type Position } from '@ispf/core';
 import { compareTrees, differs, fileTarget, fingerprint, libraryPath, listFolder, memberTarget, parseDataSet, pathTarget, patternMatcher, patternName, patternRegExp, resolveTarget, sameFile, saveFile, searchFiles, showTime, TIME_WIDTH, type DataSet, type FileEntry, type Fingerprint, type LibraryConfig, type SearchHit, type SearchResult, type Settings, type Target, type TreeCompareOptions, type TreeCompareResult } from '@ispf/files';
 import { LogonError, checkJob, loadFile, submitFtp, submitReader, type FtpSettings, type Job, type JobLine, type SubmitResult } from '@ispf/files';
-import { MacroRunner, createEngine, programEnvironment, type DialogResult, type PanelRun, type PopupPlace } from '@ispf/macro';
+import { DialogCancelled, MacroContext, MacroRunner, TableDisplays, createEngine, ispfLog, type DialogTrace, type StopAnswer, fileId, libraryCandidates, programEnvironment, whyProtected, type DeleteQuestion, type DialogHost, type DialogResult, type DialogTable, type MacroOrigin, type MacroRun, type PopupPlace, type SaveConflict, type TableLibraries } from '@ispf/macro';
 import type { AppOptions, AppPort, FileToOpen, OpenOptions } from './contract.ts';
 import { DEFAULT_MODEL, OPENAI_URL } from './aiclient.ts';
 import { AiScreen } from './aiscreen.ts';
@@ -15,7 +15,20 @@ import { VERSION } from './version.ts';
 import type { FormRow } from './formlayout.ts';
 import { FormScreen, ListScreen, note, type ListColumns, type ListItem, type Navigator, type Screen } from './screen.ts';
 import { CommandScreen } from './commandscreen.ts';
-import { PanelScreen } from './panelscreen.ts';
+import { builtInMessage, findBuiltIn } from './builtinfiles.ts';
+import { Calendar } from './calendar.ts';
+import { connectBreakpoints, openBreakpoints } from './dialogtest/breakpoints.ts';
+import { EditList } from './dialogtest/editlist.ts';
+import type { DialogTestPort } from './dialogtest/host.ts';
+import { openLog } from './dialogtest/log.ts';
+import { dialogTestMenu } from './dialogtest/menu.ts';
+import { DialogTestSession } from './dialogtest/session.ts';
+import { openTables } from './dialogtest/tables.ts';
+import { logFolder, openTraces } from './dialogtest/traces.ts';
+import { FreeCursor } from './freecursor.ts';
+import { CopyrightVisits, PRIMARY_MENU, builtInMenu, insteadOf, jumpTo, loadPrimaryMenu, loadSubmenu, menuForm, type MenuFunction, type MenuHost, type Selection, type SelectionMenu } from './primarymenu.ts';
+import { PanelScreen, type PanelOptions } from './panelscreen.ts';
+import { TableScreen } from './tablescreen.ts';
 import { TutorialScreen } from './tutorialscreen.ts';
 import { passwordPanel, submitMenu, submitOption, type SubmitPanelHost } from './submitpanels.ts';
 import { SEARCH_ROWS, readSearch, rememberSearch, searchMessage, searchValues, type SearchRequest } from './searchpanel.ts';
@@ -60,6 +73,8 @@ interface Logical {
 interface SplitView {
   readonly screens: readonly [Logical, Logical];
   readonly row: number | 'middle';
+  /** Rows of the lower part when the user divided the window, so that a lower window keeps them if it can. */
+  readonly below?: number;
 }
 /** Where a logical screen is drawn. */
 interface Region {
@@ -78,10 +93,35 @@ interface Wait {
   readonly finish: () => void;
   /** The panel that the macro waits for, or the one under the files that it opened: =X stops there. */
   readonly base: Screen | undefined;
-  pumping: boolean;
+  /** The program that waits. */
+  readonly run: MacroRun | undefined;
+  /** It waits at a breakpoint of Dialog Test, until the user enters G or C there. */
+  readonly breakpoint?: true;
+}
+/** A question of a program, READ, or PULL. It is on the screen until it is answered; nothing else gets keys meanwhile. */
+interface Question {
+  readonly run: MacroRun;
+  /** The program was stopped before the question was shown, so nobody has to answer it. */
+  readonly void: () => boolean;
+  readonly show: () => void;
+  /** Ends the question; undefined when the user leaves the panel or stops the program. */
+  readonly answer: (text: string | undefined) => void;
+}
+/** What the programs wrote that the user started in one session, until it is shown. */
+interface Output {
+  /** The split screen where they started. */
+  readonly screen: object;
+  lines: string[];
+  size: number;
+  /** A CLIST wrote something, so the panel is not called REXX. */
+  clist: boolean;
+  /** The user stopped the program, so REXX's own report of that is not shown. */
+  halted: boolean;
+  /** More will come, although no program runs. */
+  held: boolean;
 }
 const MAX_SCREENS = 8;
-/** A part of a split screen with fewer rows is not usable. */
+/** A panel needs so many rows. A part of a split screen with fewer shows only its first ones. */
 const MIN_PART = MIN_ROWS;
 
 export class App implements AppPort, Navigator {
@@ -93,26 +133,41 @@ export class App implements AppPort, Navigator {
   private rows = 24;
   private cols = 80;
   private queue: InputEvent[] = [];
-  private working = false;
+  /**
+   * The inputs and other tasks, such as opening a file at the start, that have not ended. Several are
+   * there only when macros wait for the user: a macro belongs to the input that started it.
+   */
+  private tasks = 0;
   /** Files that are being opened, whose initial macros can be running. */
   private opening = 0;
+  /** The paths of those that are not only to be looked at. */
+  private readonly toEdit: string[] = [];
   /** A question about unsaved changes was opened and not drawn yet. */
   private unseen = false;
   /** Which panels the window showed, with their first rows, and since when. Keys can be typed ahead, for an older view than the newest. */
   private views: { readonly at: number; readonly parts: ReadonlyMap<Screen, number> }[] = [];
   /** A frame is made only to find the cursor. */
   private finding = false;
+  /**
+   * The panel that the user went to in a part that is too low for it, and works with there. Any
+   * other panel on top of the active screen gets the whole window instead of such a part: one that
+   * was opened from it, also by a macro in the middle of a key, needs room to be read.
+   */
+  private inPlace: Screen | undefined;
+  /** The part of the last click, for the dragging after it. */
+  private pressed: Region | undefined;
+  private readonly free = new FreeCursor((screen) => this.measure(screen));
   private exited = false;
-  private prompt: ((answer: string) => void) | undefined;
-  private output: string[] = [];
-  private outputSize = 0;
+  /** The question that is on the screen, and those that come after it. */
+  private prompt: Question | undefined;
+  private readonly questions: Question[] = [];
+  /** An input for a question is being handled. */
   private answering = false;
+  private readonly outputs = new Map<EditSession, Output>();
   /** Macros that wait for the user, the innermost one last. */
   private waits: Wait[] = [];
   /** Number of edit sessions that ended with a save, for the return code of ISREDIT EDIT. */
   private saves = 0;
-  /** The user stopped a macro, so REXX's own report of that is not shown. */
-  private halted = false;
   private searching: AbortController | undefined;
   /** A SUBMIT that is talking to the host; Escape stops it. */
   private submitting: AbortController | undefined;
@@ -120,6 +175,27 @@ export class App implements AppPort, Navigator {
   private ftpPassword: { readonly key: string; readonly password: string } | undefined;
   private readonly settings: Settings;
   private readonly runner: MacroRunner;
+  /** The folders of the files in which macros ran. The file of an initial macro is not in a stack yet. */
+  private readonly macroPaths = new WeakMap<EditSession, string>();
+  private readonly menuHost: MenuHost;
+  /** The menus that are panels, by the form that shows them. */
+  private readonly menus = new WeakMap<Screen, SelectionMenu>();
+  /** Menus that took the place of the one that named them in ZPARENT. END there goes back, so that two menus cannot send the user to each other forever. */
+  private readonly chained = new WeakSet<Screen>();
+  /** Each visit to option 7, by its menu. It ends when that menu is no longer in a stack. */
+  private readonly tests = new Map<Screen, DialogTestSession>();
+  /** The traces and breakpoints of these visits, for the programs that run on the same logical screen. */
+  private readonly traces = new WeakMap<object, { readonly trace: DialogTrace; readonly screen: string }>();
+  /** The logical screens where the user cancelled a program at a breakpoint, while it is still ending. */
+  private readonly cancelling = new Set<Logical>();
+  /** Breakpoints that were reached while a question was on the screen, which gets all keys. They are shown after it. */
+  private readonly held: (() => void)[] = [];
+  private readonly dialogHost: DialogHost;
+  private readonly visits = new CopyrightVisits();
+  /** Set until the first menu has been read. */
+  private starting: Promise<void> | undefined;
+  /** Files that are to be opened as soon as that is done. */
+  private readonly toOpen: (() => Promise<void>)[] = [];
   private readonly services: EditServices;
   private readonly ai: AiStore;
   /** When each event came, so that keys typed ahead cannot answer a question that was not shown yet. */
@@ -132,22 +208,48 @@ export class App implements AppPort, Navigator {
     this.settings = state.settings;
     this.ai = new AiStore(options.ai?.folder ?? aiFolder(state.folder), options.ai?.environmentKey);
     const profileVariables = new Map(Object.entries(state.loadVariables()));
+    const pools = { shared: new Map<string, string>(), profile: profileVariables, saveProfile: () => state.saveVariables(Object.fromEntries(profileVariables)) };
+    this.menuHost = { panelFolders: () => this.settings.panelFolders, system: (name) => this.menuVariable(name), pools };
+    this.dialogHost = {
+      panelFolders: () => this.settings.panelFolders, builtInPanel: (name) => findBuiltIn('panels', name), builtInMessage,
+      systemVariable: (name, session) => this.menuVariable(name, session),
+      display: (run, popup, session) => this.display(session, popup, (panel) => new PanelScreen(run, this, panel)),
+      displayTable: (view, popup, session) => this.display(session, popup, (panel) => new TableScreen(view, this, panel)),
+      replaceTable: (conflict, run, ending) => this.askReplace(conflict, run, ending), saveTables: (tables, run) => this.askSave(tables, run),
+    };
     this.runner = new MacroRunner(
       () => createEngine(this.settings.rexxEngine, options.helper, this.settings.rexxPath),
       () => this.settings.macroFolders,
-      { shared: new Map(), profile: profileVariables, saveProfile: () => state.saveVariables(Object.fromEntries(profileVariables)) },
+      pools,
       {
-        say: (t) => this.say(t), pull: () => this.ask(),
-        dialog: { panelFolders: () => this.settings.panelFolders, display: (run, popup) => this.display(run, popup) },
+        // Leaving the input panel answers PULL with an empty line.
+        say: (t, run) => this.say(t, run), pull: async (run) => (await this.ask(run)) ?? '', read: (run) => this.ask(run),
+        dialog: this.dialogHost,
+      },
+      {
+        clistFolders: () => this.settings.clistFolders,
+        builtInProgram: (name) => findBuiltIn('programs', name),
+        screen: (session) => this.logicals.find((l) => l.stack.some((s) => s instanceof EditScreen && s.session === session)) ?? this.active,
+        clist: {
+          cwd: (session) => this.macroPaths.get(session) ?? options.cwd,
+          library: () => this.library, protectedPaths: () => this.protectedPaths(),
+          busy: (path, id) => this.whyInUse(path, id),
+          confirm: (question, run) => this.askDelete(question, run),
+          screenSize: () => ({ lines: this.size.rows, columns: this.size.cols }),
+        },
+        tableLibraries: () => this.tableLibraries(),
+        trace: (screen) => this.traces.get(screen),
+        log: (short, long) => ispfLog(logFolder(state.folder)).message(short, long),
       },
     );
     this.services = {
       state, nav: this, clipboards: new Map(), consumed: undefined,
       inUse: (path, except, readOnlyToo) => this.inUse(path, except, readOnlyToo),
+      protect: (screen, path) => this.protect(screen, path),
       locate: (name, near) => this.locate(name, near),
       clipboardRead: () => options.clipboard.read(),
       clipboardWrite: (t) => options.clipboard.write(t),
-      runMacro: (s, name, args) => this.runMacro(s, name, args),
+      runMacro: (screen, name, args, origin) => this.runMacro(screen, name, args, origin),
       closed: (screen) => this.editClosed(screen),
       confirmLeave: (screen, jump) => {
         this.ownerOf(screen).stack.push(this.confirmLeave(screen, jump));
@@ -183,21 +285,45 @@ export class App implements AppPort, Navigator {
   }
 
   start(): void {
-    this.stack = [this.primaryMenu()];
+    // The first start goes on, and leads to the same menu.
+    if (this.starting) return;
+    // The built-in menu is there at once. Keys and files wait until the one of the user has been read.
+    this.stack = [this.menuScreen(builtInMenu(this.menuHost))];
+    this.tasks++;
     this.options.onChange();
+    this.starting = this.finishStart();
+  }
+
+  private async finishStart(): Promise<void> {
+    try {
+      await this.toMenu();
+      for (let open = this.toOpen.shift(); open; open = this.toOpen.shift()) await open();
+    } catch (e) {
+      this.fail(e);
+    } finally {
+      this.starting = undefined;
+      this.opened();
+    }
   }
 
   async openFile(name: string, options: OpenOptions = {}): Promise<void> {
-    if (this.working) return;
+    if (this.starting) { this.toOpen.push(() => this.openHere(name, options)); return this.starting; }
+    if (this.tasks) return;
     // Busy, so that Escape can stop an initial macro and typed keys wait.
-    this.working = true;
+    this.tasks++;
     await this.openHere(name, options);
     this.opened();
   }
 
   async openTwo(upper: FileToOpen, lower: FileToOpen): Promise<void> {
-    if (this.working) return;
-    this.working = true;
+    if (this.starting) { this.toOpen.push(() => this.openBoth(upper, lower)); return this.starting; }
+    if (this.tasks) return;
+    this.tasks++;
+    await this.openBoth(upper, lower);
+    this.opened();
+  }
+
+  private async openBoth(upper: FileToOpen, lower: FileToOpen): Promise<void> {
     const first = this.active;
     // Both screens exist before a file is opened: an initial macro that ends one leaves the other.
     const second: Logical = { stack: [], direct: false };
@@ -210,7 +336,6 @@ export class App implements AppPort, Navigator {
       this.active = first;
       this.previous = second;
     }
-    this.opened();
   }
 
   /** Opens a file in the active logical screen. */
@@ -225,19 +350,21 @@ export class App implements AppPort, Navigator {
       if (top instanceof EditScreen && options.line && options.line > Math.max(1, count)) top.message ??= note(`No line ${options.line}`, `The file has only ${count} line${count === 1 ? '' : 's'}`, 'warning');
     } catch (e) {
       // Never drop panels that are open: they may hold unsaved changes.
-      if (!this.stack.length) { this.active.direct = false; this.stack = [this.primaryMenu()]; }
+      if (!this.stack.length) { this.active.direct = false; await this.toMenu(); }
       this.fail(e);
     }
   }
 
   private opened(): void {
-    this.working = false;
+    this.tasks--;
     this.showOutput();
+    this.noteMenus();
     if (!this.exited) this.options.onChange();
-    void this.drain();
+    void this.pump();
   }
 
   resize(rows: number, cols: number): void {
+    this.pressed = undefined;
     this.rows = rows;
     this.cols = cols;
     this.options.onChange();
@@ -265,13 +392,16 @@ export class App implements AppPort, Navigator {
 
   render(): ScreenFrame {
     this.unseen = false;
+    // The window can have become lower, or the cursor can have moved without a key.
+    this.reveal();
     const frame = this.frame();
     this.noteView();
     return frame;
   }
 
   private shownParts(): Map<Screen, number> {
-    return new Map(this.regions().flatMap((r): [Screen, number][] => { const top = r.logical.stack.at(-1); return top ? [[top, r.top]] : []; }));
+    // Of a part that is too low only some rows can be seen, so its panel does not count as shown.
+    return new Map(this.regions().filter((r) => r.rows >= MIN_PART).flatMap((r): [Screen, number][] => { const top = r.logical.stack.at(-1); return top ? [[top, r.top]] : []; }));
   }
 
   private noteView(): void {
@@ -292,9 +422,12 @@ export class App implements AppPort, Navigator {
   private frame(): ScreenFrame {
     const { cols } = this.size;
     const regions = this.regions();
-    const frames = regions.map((r) => (r.logical.stack.at(-1) ?? this.primaryMenu()).render(r.rows, cols));
+    const frames = regions.map((r) => {
+      const top = r.logical.stack.at(-1) ?? this.menuScreen(builtInMenu(this.menuHost));
+      return r.rows < MIN_PART ? this.firstRows(top, r.rows, cols) : this.free.show(top, top.render(r.rows, cols));
+    });
     const [first, second] = frames;
-    if (!first || !second) return first ?? this.primaryMenu().render(this.size.rows, cols);
+    if (!first || !second) return first ?? this.menuScreen(builtInMenu(this.menuHost)).render(this.size.rows, cols);
     const at = regions.findIndex((r) => r.logical === this.active);
     const own = frames[at] ?? first;
     const divider = [{ text: '. '.repeat(cols).slice(0, cols), fg: 'blue' as const, input: false, reverse: false }];
@@ -304,20 +437,54 @@ export class App implements AppPort, Navigator {
     };
   }
 
+  /**
+   * The first rows of a panel in a part that is too low for it. They do not count as read. The
+   * panel is drawn for the whole window, which it has while it is active. With another height it
+   * would scroll to its cursor, and a program that runs in it would get another terminal size.
+   */
+  private firstRows(screen: Screen, rows: number, cols: number): ScreenFrame {
+    const before = this.finding;
+    this.finding = true;
+    try {
+      const frame = screen.render(this.size.rows, cols);
+      const { cursor } = this.free.show(screen, frame);
+      return { ...frame, rows, lines: frame.lines.slice(0, rows), cursor: { row: Math.min(rows - 1, cursor.row), col: cursor.col } };
+    } finally {
+      this.finding = before;
+    }
+  }
+
   /** The visible parts of the window: one, or two with a dividing line between them. */
   private regions(): Region[] {
     const { rows } = this.size;
     const view = this.view;
-    // A window that became too low for two parts shows only the active one.
-    if (!view || rows < 2 * MIN_PART + 1) return [{ logical: this.active, top: 0, rows }];
-    const row = Math.max(MIN_PART, Math.min(rows - MIN_PART - 1, view.row === 'middle' ? Math.floor((rows - 1) / 2) : view.row));
-    return [{ logical: view.screens[0], top: 0, rows: row }, { logical: view.screens[1], top: row + 1, rows: rows - row - 1 }];
+    const whole = [{ logical: this.active, top: 0, rows }];
+    if (!view) return whole;
+    // A window that became too low for two usable parts shows only the active one, unless the user made one so low.
+    const chosen = view.row !== 'middle' && Math.min(view.row, view.below ?? MIN_PART) < MIN_PART;
+    if (!chosen && rows < 2 * MIN_PART + 1) return whole;
+    // The user can make a part as low as one row. In a window that became lower, the lower part
+    // keeps at least the rows that it had, or those that a panel needs.
+    const below = Math.min(MIN_PART, view.below ?? MIN_PART);
+    const row = Math.max(1, Math.min(rows - 1 - below, view.row === 'middle' ? Math.floor((rows - 1) / 2) : view.row));
+    const parts = [{ logical: view.screens[0], top: 0, rows: row }, { logical: view.screens[1], top: row + 1, rows: rows - row - 1 }];
+    // The AI panel has questions that count only when all of them could be read.
+    const top = this.stack.at(-1);
+    const zoomed = !top || top !== this.inPlace || top.ownsKeys || top instanceof AiScreen;
+    return zoomed && parts.some((p) => p.logical === this.active && p.rows < MIN_PART) ? whole : parts;
   }
 
   // -------------------------------------------------------- logical screens
 
-  private activate(logical: Logical): void {
+  /** True when only the first rows of the active panel can be seen. */
+  get cropped(): boolean {
+    return this.regions().some((r) => r.logical === this.active && r.rows < MIN_PART);
+  }
+
+  /** With `zoom`, a screen whose part is too low gets the whole window until the user leaves it. */
+  private activate(logical: Logical, zoom = true): void {
     if (logical === this.active) return;
+    this.inPlace = zoom ? undefined : logical.stack.at(-1);
     // A screen that is not visible takes the place of the active one.
     if (this.view && !this.view.screens.includes(logical)) {
       const [a, b] = this.view.screens;
@@ -327,42 +494,103 @@ export class App implements AppPort, Navigator {
     this.active = logical;
   }
 
-  private cursorRow(): number {
+  /** The frame of a panel in the active part, with the cursor where the panel itself has it. */
+  private measure(screen: Screen): ScreenFrame {
+    const { rows, cols } = this.size;
     this.finding = true;
     try {
-      return this.frame().cursor.row;
+      const own = this.regions().find((r) => r.logical === this.active)?.rows ?? rows;
+      return screen.render(own < MIN_PART ? rows : own, cols);
+    } finally {
+      this.finding = false;
+    }
+  }
+
+  /** Gives a low part the whole window when its cursor went below the rows that can be seen. */
+  private reveal(): void {
+    const top = this.stack.at(-1);
+    // A program keeps the whole window when it ends, so that its last output stays.
+    if (top?.ownsKeys) this.inPlace = undefined;
+    const own = this.regions().find((r) => r.logical === this.active);
+    if (own && top && own.rows < MIN_PART && this.free.show(top, this.measure(top)).cursor.row >= own.rows) this.inPlace = undefined;
+  }
+
+  /**
+   * Up and Down take the cursor over the line of a divided window into the other part, as on a
+   * terminal. There the arrow does not scroll the panel, or the other part would be out of reach
+   * below a long file. True when nothing is left to do for the key.
+   */
+  private async crossed(event: InputEvent): Promise<boolean> {
+    if (event.type !== 'key' || (event.key !== 'Up' && event.key !== 'Down') || event.shift || this.prompt) return false;
+    // The file of an initial macro opens in the active screen, so that must stay the same one.
+    if (this.opening) return false;
+    const regions = this.regions();
+    const top = this.stack.at(-1);
+    const at = regions.findIndex((r) => r.logical === this.active);
+    const own = regions[at];
+    if (regions.length < 2 || !own || !top || top.ownsKeys) return false;
+    const down = event.key === 'Down';
+    const { row, col } = this.free.show(top, this.measure(top)).cursor;
+    if (row !== (down ? own.rows - 1 : 0)) return false;
+    const next = regions[at + (down ? 1 : -1)];
+    // At the end of the window, a low part has more rows that cannot be seen. With one row not
+    // even its command line can be seen, so there Down goes on and the part gets the whole window.
+    if (!next) return own.rows > 1 && own.rows < MIN_PART;
+    this.activate(next.logical, false);
+    const screen = this.stack.at(-1);
+    if (screen) await this.free.enter(screen, { row: down ? 0 : next.rows - 1, col });
+    return true;
+  }
+
+  private cursorInWindow(): Position {
+    this.finding = true;
+    try {
+      return this.frame().cursor;
     } finally {
       this.finding = false;
     }
   }
 
   /**
-   * SPLIT divides the window at the cursor, and opens a second logical screen when there
-   * is only one. With the cursor near the top or bottom each screen keeps the whole window.
-   * SPLIT NEW and START always open another one.
+   * SPLIT divides the window at the row of the cursor, and opens a second logical screen when
+   * there is only one. In the first row it divides at the second one, because the upper part
+   * needs a row. In the last row there is no room for a lower part, so nothing happens.
+   * SPLIT NEW and START always open another screen, from the last row in the whole window.
    */
-  private split(operand: string, open: boolean): void {
+  private async split(operand: string, open: boolean): Promise<void> {
     if (operand && operand !== 'NEW') throw new CommandError('Invalid operand', 'Use SPLIT or SPLIT NEW');
-    const { rows } = this.size;
-    // On the command panel the cursor can belong to a program, so the window is halved.
-    const row = this.stack.at(-1) instanceof CommandScreen && !this.view ? Math.floor(rows / 2) : this.cursorRow();
-    const inside = row >= MIN_PART && row < rows - MIN_PART;
     const from = this.active;
     let other = this.view?.screens.find((l) => l !== from) ?? (this.previous && this.logicals.includes(this.previous) ? this.previous : this.logicals.find((l) => l !== from));
     const add = open || operand === 'NEW' || !other;
-    if (add) {
-      if (this.logicals.length >= MAX_SCREENS) throw new CommandError('Too many screens', `There can be ${MAX_SCREENS} screens; leave one with =X first`);
-      other = { stack: [], direct: false };
+    if (add && this.logicals.length >= MAX_SCREENS) throw new CommandError('Too many screens', `There can be ${MAX_SCREENS} screens; leave one with =X first`);
+    // Read before anything changes. The window can get another size meanwhile, so its rows are counted after it.
+    const menu = add ? await this.primaryMenu() : undefined;
+    const { rows } = this.size;
+    // On the command panel the cursor can belong to a program, and its fields are near the top. So
+    // the window is halved, unless the user has moved the cursor to another place.
+    const top = this.stack.at(-1);
+    const row = top instanceof CommandScreen && !this.free.has(top) && !this.view ? Math.floor(rows / 2) : this.cursorInWindow().row;
+    const inside = row < rows - 1;
+    if (!inside && !open && operand !== 'NEW') return;
+    const firstRow = (): number => this.regions().find((r) => r.logical === from)?.top ?? 0;
+    const before = firstRow();
+    if (menu) {
+      other = { stack: [menu], direct: false };
       this.logicals.push(other);
-    } else if (!inside && !this.view) {
-      from.stack.at(-1)!.message = note('Screen already split', 'F9 goes to the other screen. SPLIT NEW opens one more.');
-      return;
     }
     const upper = this.view?.screens[0] === other && !add ? other! : from;
-    this.view = inside ? { screens: upper === from ? [from, other!] : [other!, from], row } : undefined;
-    if (!add) return;
-    this.activate(other!);
-    this.stack = [this.primaryMenu()];
+    const line = Math.max(1, row);
+    this.view = inside ? { screens: upper === from ? [from, other!] : [other!, from], row: line, below: rows - 1 - line } : undefined;
+    // The first row of the part can have moved, but the cursor stays where it is in the window.
+    if (top) this.free.shift(top, before - firstRow());
+    if (!menu) {
+      // The cursor cannot stay in a part that became too low for it, so it goes to the other one.
+      if ((upper === from ? line : rows - 1 - line) < MIN_PART) this.activate(other!, false);
+      return;
+    }
+    this.activate(other!, false);
+    // A part of one row shows only the title. With the cursor there the user sees the divided window.
+    if (rows - 1 - line === 1) this.free.put(menu, { row: 0, col: 0 });
   }
 
   /** SWAP, SWAP NEXT, SWAP PREV, SWAP number and SWAP LIST. */
@@ -430,7 +658,9 @@ export class App implements AppPort, Navigator {
     }
     this.exited = true;
     for (const s of this.allScreens) if (s instanceof CommandScreen || s instanceof AiScreen) s.stop();
-    this.options.onExit();
+    // A front end can end the process in onExit, so the tables of Dialog Test are closed first.
+    if (this.tests.size) void this.endTests().finally(() => this.options.onExit());
+    else this.options.onExit();
   }
 
   selectedText(): string {
@@ -440,7 +670,7 @@ export class App implements AppPort, Navigator {
   }
 
   hasUnsavedChanges(): boolean {
-    return this.allScreens.some((s) => s instanceof EditScreen && s.dirty);
+    return this.allScreens.some((s) => s instanceof EditScreen && s.dirty) || [...this.tests.values()].some((test) => test.unsaved);
   }
 
   get commandRunning(): boolean {
@@ -448,7 +678,7 @@ export class App implements AppPort, Navigator {
   }
 
   get busy(): boolean {
-    return this.working || this.queue.length > 0;
+    return this.tasks > 0 || this.queue.length > 0 || this.runner.running;
   }
 
   get currentFile(): { path: string; browse: boolean } | undefined {
@@ -463,7 +693,8 @@ export class App implements AppPort, Navigator {
   goTo(line: number, col = 1): void {
     const top = this.stack.at(-1);
     // A running macro owns the cursor.
-    if (!(top instanceof EditScreen) || this.working) return;
+    if (!(top instanceof EditScreen) || this.tasks) return;
+    this.free.release(top);
     top.goTo(line, col);
     this.options.onChange();
   }
@@ -474,26 +705,13 @@ export class App implements AppPort, Navigator {
 
   handle(event: InputEvent): void {
     if (this.exited || (this.unseen && event.type !== 'resize')) return;
-    // Busy can also mean an ordinary key; Escape must not discard the keys typed before it then.
-    const stoppable = this.runner.running || this.searching || this.prompt || this.submitting;
-    if (this.working && stoppable && event.type === 'key' && event.key === 'Escape') {
+    // An ordinary key can be on its way too; without something to stop, Escape waits behind it like every other key.
+    if (event.type === 'key' && event.key === 'Escape' && (this.stoppable() || this.searching || this.submitting || this.prompt)) {
       this.interrupt();
       return;
     }
-    // A macro that waits for PULL holds the queue, so its panel gets events directly.
-    if (this.working && this.prompt) {
-      this.enqueue(event);
-      void this.answer();
-      return;
-    }
-    // So do a macro's panel and the files that its EDIT opened.
-    if (this.working && this.waits.length) {
-      this.enqueue(event);
-      void this.pump();
-      return;
-    }
     this.enqueue(event);
-    void this.drain();
+    void this.pump();
   }
 
   /** Keys typed during a long command wait, but a stuck one must not fill the memory. */
@@ -512,39 +730,49 @@ export class App implements AppPort, Navigator {
     if (top) top.message = note('Input lost', 'Too much was typed while a command was running', 'error');
   }
 
-  /** Gives the waiting events, also those typed ahead, to the REXX input panel in order. */
-  private async answer(): Promise<void> {
-    if (this.answering) return;
-    this.answering = true;
-    try {
-      while (this.prompt) {
-        const e = this.queue.shift();
-        if (!e) return;
-        await this.deliver(e);
-      }
-    } finally {
-      this.answering = false;
-    }
+  /**
+   * Whether the next input can be handled now. A question of a program gets every input. Otherwise
+   * nothing may be at work, on any split screen, because a macro must not find keys in the middle of
+   * its changes. An input that started a macro does not end before it, so the inputs whose macros wait
+   * for the user are all that may be left. Each of them has one wait. One run can have several: a file
+   * that the user picks in a list of its EDIT can have an initial macro, which belongs to the same run.
+   */
+  private get ready(): boolean {
+    if (this.prompt) return !this.answering;
+    return !this.programWorks && this.tasks <= this.waits.length;
+  }
+
+  private get waitingRuns(): Set<MacroRun | undefined> {
+    return new Set(this.waits.map((w) => w.run));
+  }
+
+  /** Some program does not wait for the user. */
+  private get programWorks(): boolean {
+    const waiting = this.waitingRuns;
+    return this.runner.runs.some((run) => !waiting.has(run));
   }
 
   /**
-   * Gives waiting events to the panels while the innermost macro waits for the user. A key
-   * there can start a macro that waits too; that one gets a pump of its own, and this one goes
-   * on when it is done.
+   * Handles the waiting inputs, one after the other. It is called for a new input, and when a macro
+   * begins to wait for the user. While an input runs a macro that waits, further calls handle the
+   * next ones. When that macro goes on they stop, and the call whose input ends last continues.
    */
   private async pump(): Promise<void> {
-    const wait = this.waits.at(-1);
-    if (!wait || wait.pumping) return;
-    wait.pumping = true;
-    try {
-      while (this.waits.at(-1) === wait && !this.prompt && !this.exited) {
-        const e = this.queue.shift();
-        if (!e) return;
+    while (this.ready && !this.exited) {
+      const e = this.queue.shift();
+      if (!e) return;
+      const answers = this.prompt !== undefined;
+      if (answers) this.answering = true;
+      this.tasks++;
+      try {
         await this.deliver(e);
         this.settleWaits();
+      } finally {
+        this.tasks--;
+        if (answers) this.answering = false;
+        // The front end asks whether the editor is busy, and that can have changed.
+        if (!this.exited && !this.queue.length) this.options.onChange();
       }
-    } finally {
-      wait.pumping = false;
     }
   }
 
@@ -553,28 +781,21 @@ export class App implements AppPort, Navigator {
     for (const w of [...this.waits].reverse()) if (w.over()) w.finish();
   }
 
-  private async drain(): Promise<void> {
-    if (this.working) return;
-    this.working = true;
-    try {
-      for (let e = this.queue.shift(); e && !this.exited; e = this.queue.shift()) await this.deliver(e);
-    } finally {
-      this.working = false;
-      if (!this.exited) this.options.onChange();
-    }
-  }
-
   /** A mouse event in row numbers of its own part; a click there also makes that part active. */
   private locateMouse(event: InputEvent): InputEvent | undefined {
     if (event.type !== 'mouse') return event;
     const { row, col } = event.at;
     const regions = this.regions();
+    if (event.action === 'down') this.pressed = undefined;
     if (event.action === 'down' && !this.prompt) {
       const hit = regions.find((r) => row >= r.top && row < r.top + r.rows);
-      if (!hit) return undefined;
-      this.activate(hit.logical);
+      // The file of an initial macro opens in the active screen, so that must stay the same one.
+      if (!hit || (this.opening && hit.logical !== this.active)) return undefined;
+      this.activate(hit.logical, false);
     }
-    const own = regions.find((r) => r.logical === this.active);
+    // A click can give its part the whole window. The mouse then still moves over the rows as they were at the click.
+    if (event.action === 'down') this.pressed = regions.find((r) => r.logical === this.active);
+    const own = event.action === 'drag' && this.pressed?.logical === this.active ? this.pressed : regions.find((r) => r.logical === this.active);
     if (!own) return undefined;
     return { ...event, at: { row: Math.max(0, Math.min(own.rows - 1, row - own.top)), col } };
   }
@@ -584,34 +805,59 @@ export class App implements AppPort, Navigator {
     if (!event) return;
     const before = this.stack.at(-1);
     try {
+      if (await this.crossed(event)) {
+        this.noteMenus();
+        this.options.onChange();
+        return;
+      }
       if (event.type === 'pasteClipboard') {
         const text = await this.options.clipboard.read();
-        if (text) await before?.handle({ type: 'paste', text });
-      } else await before?.handle(event);
+        if (text && before) await this.free.handle(before, { type: 'paste', text }, false);
+      } else if (before) await this.free.handle(before, event, event.type === 'function' && /^(SPLIT|SWAP|START)\b/.test(this.keyCommand(event.number)));
     } catch (e) {
       this.fail(e);
     }
+    await this.endCancelled().catch((e: unknown) => this.fail(e));
     const top = this.stack.at(-1);
     if (top instanceof ListScreen && top !== before) await top.resume().catch((e: unknown) => this.fail(e));
+    await this.endTests();
     if (!this.prompt) this.showOutput();
+    this.reveal();
+    this.noteMenus();
     this.options.onChange();
+  }
+
+  /**
+   * The program that Escape stops: one that works now, or else the innermost one that waits for the
+   * user on this screen. A dialog that waits on another split screen goes on.
+   */
+  private stoppable(): MacroRun | undefined {
+    const waiting = this.waitingRuns;
+    return this.runner.runs.findLast((run) => !waiting.has(run)) ?? this.runner.runs.findLast((run) => run.screen === this.active);
   }
 
   private interrupt(): void {
     this.queue = [];
-    this.halted = this.runner.running;
-    this.runner.interrupt();
-    // Panels of the macros close; files that their EDIT opened stay, with what was typed in them.
-    for (const w of [...this.waits].reverse()) w.finish();
+    const { prompt } = this;
+    // A search or SUBMIT of the user ends alone; a program that waits on a panel meanwhile goes on.
+    const own = !prompt && !this.programWorks && (this.searching ?? this.submitting);
+    if (own) { own.abort(); return; }
+    const run = prompt?.run ?? this.stoppable();
+    if (run) {
+      this.outputOf(run).halted = true;
+      this.runner.interrupt(run);
+      // Panels of its macros close; files that their EDIT opened stay, with what was typed in them.
+      for (const w of [...this.waits].reverse()) if (w.run === run) w.finish();
+    }
     this.searching?.abort();
     this.submitting?.abort();
     // End a PULL as well, so that the macro's panel closes.
-    const answer = this.prompt;
-    if (answer) { this.prompt = undefined; this.stack.pop(); answer(''); }
+    prompt?.answer(undefined);
   }
 
-
   private fail(e: unknown): void {
+    // What happens then is in endCancelled.
+    if (e instanceof DialogCancelled) return;
     const screen = this.stack.at(-1);
     const m: Message = e instanceof CommandError ? note(e.short, e.long, 'error') : note('Request failed', e instanceof Error ? e.message : String(e), 'error');
     if (screen) screen.message = m;
@@ -647,14 +893,7 @@ export class App implements AppPort, Navigator {
   }
 
   back(message?: Message): void {
-    const answer = this.prompt;
-    if (answer) {
-      // Leaving the REXX input panel answers PULL with an empty line.
-      this.prompt = undefined;
-      this.stack.pop();
-      answer('');
-      return;
-    }
+    if (this.prompt) { this.prompt.answer(undefined); return; }
     this.stack.pop();
     const top = this.stack.at(-1);
     if (!top) { this.exit(); return; }
@@ -673,13 +912,13 @@ export class App implements AppPort, Navigator {
     if (this.opening && ['SPLIT', 'START', 'SWAP'].includes(name)) throw new CommandError('Not in an initial macro', `${name} works after the file is open`);
     switch (name) {
       case '': return true;
-      case 'END': case 'CANCEL': case 'CAN': this.back(); return true;
+      case 'END': case 'CANCEL': case 'CAN': await this.leaveMenu(); return true;
       case 'RETURN': await this.jump('RETURN'); return true;
       case 'HELP': this.help(this.stack.at(-1)?.topic ?? 'MENU'); return true;
       case 'TUTOR': this.push(new TutorialScreen(this)); return true;
       case 'KEYS': this.push(this.keysPanel()); return true;
-      case 'SPLIT': this.split(rest[0]?.toUpperCase() ?? '', false); return true;
-      case 'START': this.split('', true); return true;
+      case 'SPLIT': await this.split(rest[0]?.toUpperCase() ?? '', false); return true;
+      case 'START': await this.split('', true); return true;
       case 'SWAP': await this.swap(rest[0]?.toUpperCase() ?? ''); return true;
       case 'RFIND': case 'RCHANGE': case 'RETRIEVE': case 'LEFT': case 'RIGHT': {
         const top = this.stack.at(-1);
@@ -697,32 +936,98 @@ export class App implements AppPort, Navigator {
     return false;
   }
 
-  /** Leaves every open panel, saving edits through END, and then goes to `path`, such as 3.4. */
-  private async jump(path: string): Promise<void> {
-    const bases = new Set(this.waits.map((w) => w.base));
-    while (this.stack.length) {
-      const top = this.stack.at(-1);
-      // A macro waits for this panel, or runs in the file under the ones that it opened: it must go on first.
-      if (top && bases.has(top)) {
-        top.message = note('Jump stopped here', 'A macro of this panel is still running. It goes on now; jump again when it has ended.', 'warning');
+  /** Starts the active screen again with a new menu. Who worked in a low part stays there, as after END. */
+  private async toMenu(): Promise<void> {
+    this.showMenu(await this.primaryMenu());
+  }
+  private showMenu(menu: Screen): void {
+    this.stack = [menu];
+    if (this.inPlace) this.inPlace = menu;
+  }
+
+  /** The panels that macros wait for, or run under: they must go on before those can close. */
+  private get waitBases(): ReadonlySet<Screen | undefined> {
+    return new Set(this.waits.map((w) => w.base));
+  }
+
+  /**
+   * Closes the panel on top as END does, so that nothing that was typed in it is lost. False when it
+   * must stay. It then says why, or the user is asked. `path` is where a jump goes on after that question.
+   */
+  private async closeTop(top: Screen, path?: string): Promise<boolean> {
+    if (this.waitBases.has(top)) {
+      top.message = this.jumpStopped(top, 'panel');
+      return false;
+    }
+    // A list of Dialog Test has what was typed in it only for itself until END.
+    if (top instanceof EditList && !(await top.store())) return false;
+    if (top instanceof EditScreen && !top.session.closed) {
+      top.jump = path;
+      // As with F3: text of TE, typed lines and line commands belong to the file before END saves it.
+      await top.session.enter('END');
+      top.jump = undefined;
+      // The user is asked first, AUTOSAVE is OFF, or saving failed: stay, so that nothing is lost.
+      if (!top.session.closed) { top.flushRecovery(); return false; }
+      if (top.session.closed === 'saved') this.saves++;
+      top.flushRecovery();
+      if (top.target.path && !top.session.readOnly) this.options.state.clearRecovery(top.target.path);
+    }
+    if (top instanceof CommandScreen || top instanceof AiScreen) top.stop();
+    this.stack = this.stack.filter((s) => s !== top);
+    return true;
+  }
+
+  /** Why a jump ends at a panel under which a program waits. */
+  private jumpStopped(top: Screen, what: 'panel' | 'file'): Message {
+    return this.waits.some((w) => w.base === top && w.breakpoint)
+      ? note('Jump has no effect', 'A program waits at this breakpoint. G lets it go on, and C cancels it.', 'warning')
+      : note('Jump stopped here', `A macro of this ${what} is still running. It goes on now; jump again when it has ended.`, 'warning');
+  }
+
+  /** See DialogTestPort. */
+  private async closeAbove(screen: Screen): Promise<'closed' | 'kept' | 'absent'> {
+    if (!this.stack.includes(screen)) return 'absent';
+    for (let top = this.stack.at(-1); top && top !== screen; top = this.stack.at(-1)) if (!(await this.closeTop(top))) return 'kept';
+    return 'closed';
+  }
+
+  /**
+   * Leaves every open panel, saving edits through END, and then goes to `path`, such as 3.4. `start`
+   * is the panel in which the user typed it. RETURN and a jump go on from there, also when it is a
+   * menu that would stop them. A file has closed before its jump comes here, so it must be given: the
+   * menu that is on top then is not where the user was.
+   */
+  private async jump(path: string, start = this.stack.at(-1)): Promise<void> {
+    // Read before any panel is closed, so that the user always has one.
+    const menu = path === 'X' ? undefined : await this.primaryMenu();
+    for (let top = this.stack.at(-1); top; top = this.stack.at(-1)) {
+      // A submenu with ZPRIM = YES is a primary option menu too: RETURN and jumps stop there.
+      const nested = this.stack.length > 1 && path !== 'X' ? this.menus.get(top) : undefined;
+      // RETURN on such a menu goes on to the next one.
+      if (nested?.primary && !(path === 'RETURN' && top === start)) {
+        if (path !== 'RETURN') await this.follow(top, path);
         return;
       }
-      if (top instanceof EditScreen && !top.session.closed) {
-        top.jump = path;
-        await top.session.execute('END');
-        top.jump = undefined;
-        // The user is asked first, AUTOSAVE is OFF, or saving failed: stay, so that nothing is lost.
-        if (!top.session.closed) return;
-        top.flushRecovery();
-        if (top.target.path && !top.session.readOnly) this.options.state.clearRecovery(top.target.path);
+      // Dialog Test has a menu of its own for RETURN, options of its own for =7.n, and perhaps changed
+      // tables. When it has asked about them, it calls this again with its menu on top, as `start`.
+      const test = top === start ? undefined : this.tests.get(top);
+      if (test) {
+        if (path !== 'RETURN') await test.nav.command(`=${path}`);
+        return;
       }
-      if (top instanceof CommandScreen || top instanceof AiScreen) top.stop();
-      this.stack.pop();
+      if (!(await this.closeTop(top, path))) return;
     }
-    if (path === 'X' || (path === 'RETURN' && this.active.direct)) { this.exit(); return; }
+    if (!menu || (path === 'RETURN' && this.active.direct)) { this.exit(); return; }
     this.active.direct = false;
-    this.stack = [this.primaryMenu()];
-    if (path !== 'RETURN') await this.option(path);
+    this.showMenu(menu);
+    // A jump that was typed on the main menu and fails does not leave it.
+    if (start && this.menus.get(start)?.name === PRIMARY_MENU) this.visits.replace(this.active, start, menu);
+    if (path !== 'RETURN') await this.follow(menu, path);
+  }
+
+  /** The logical screen where a program was started, or the active one when that has ended. */
+  private screenOf(run: MacroRun | undefined): Logical {
+    return this.logicals.find((l) => l === run?.screen) ?? this.active;
   }
 
   /** The logical screen that has the panel. */
@@ -741,12 +1046,12 @@ export class App implements AppPort, Navigator {
     this.settleWaits();
     if (screen.jump && waited) {
       const top = owner.stack.at(-1);
-      if (top) top.message = note('Jump stopped here', 'A macro of this file is still running. It goes on now; jump again when it has ended.', 'warning');
+      if (top) top.message = this.jumpStopped(top, 'file');
       return;
     }
     if (screen.jump) {
       this.activate(owner);
-      await this.jump(screen.jump.replace(/^=/, ''));
+      await this.jump(screen.jump.replace(/^=/, ''), screen);
       return;
     }
     if (!owner.stack.length) { this.exit(owner); return; }
@@ -757,17 +1062,225 @@ export class App implements AppPort, Navigator {
     if (top instanceof ListScreen) await top.reload();
   }
 
-  private async option(path: string): Promise<void> {
-    const [first = '', ...more] = path.split('.');
-    switch (first) {
-      case '0': this.push(this.settingsMenu()); if (more[0]) this.setting(more[0], more[1]); break;
-      case '1': this.push(this.entryPanel(true)); break;
-      case '2': this.push(this.entryPanel(false)); break;
-      case '3': this.push(this.utilitiesMenu()); if (more[0]) await this.utility(more[0]); break;
-      case '6': this.push(this.commandPanel()); break;
-      case 'T': this.push(new TutorialScreen(this)); break;
-      case 'X': this.exit(); break;
-      default: throw new CommandError('Invalid option', `"${path}" is not an option of this menu`);
+  /** A jump such as 3.4 from the menu that is on top. */
+  private async follow(form: Screen, path: string): Promise<void> {
+    const menu = this.menus.get(form);
+    if (!path || !menu) return;
+    const open = (name: string): Promise<SelectionMenu> => loadSubmenu(this.menuHost, name);
+    const selection = await jumpTo(menu, path, open);
+    const { action, through } = selection;
+    // The menu itself says that the user wants to leave it. For a jump that means only that it goes nowhere.
+    if (action.kind === 'end' && !through.length) return;
+    if (action.kind !== 'broken' || through.length || menu.name !== PRIMARY_MENU) { await this.choose(form, selection); return; }
+    const builtIn = builtInMenu(this.menuHost);
+    await this.choose(this.useBuiltIn(form, builtIn, action.message), await jumpTo(builtIn, path, open));
+  }
+
+  /** The built-in menu takes the place of one that failed, also in a low part of the window. */
+  private useBuiltIn(failed: Screen, menu: SelectionMenu, message: Message): Screen {
+    const screen = this.menuScreen(menu);
+    screen.message = message;
+    const owner = this.ownerOf(failed);
+    this.visits.replace(owner, failed, screen);
+    owner.stack = owner.stack.map((s) => (s === failed ? screen : s));
+    if (this.inPlace === failed) this.inPlace = screen;
+    return screen;
+  }
+
+  /** Carries out what a menu selected. `form` shows the menu. */
+  private async choose(form: Screen, { through, action }: Selection): Promise<void> {
+    // All of them are made first: one that fails changes nothing.
+    const screens = through.map((menu) => this.menuScreen(menu));
+    for (const screen of screens) this.push(screen);
+    const top = screens.at(-1) ?? form;
+    switch (action.kind) {
+      case 'none': case 'invalid': if (action.message) top.message = action.message; return;
+      case 'exit': this.exit(); return;
+      case 'end': this.back(); return;
+      case 'broken':
+        if (this.menus.get(top)?.name === PRIMARY_MENU) this.useBuiltIn(top, builtInMenu(this.menuHost), action.message);
+        else this.back(action.message);
+        return;
+      // Only programs of the macro folders, never a system command.
+      case 'command': await this.runProgram(action.name, action.parameters, true); return;
+      case 'function': await this.menuFunction(action.name, action.rest);
+    }
+  }
+
+  private async menuFunction(name: MenuFunction, rest: string): Promise<void> {
+    const [first = '', second] = rest.split('.');
+    switch (name) {
+      case 'SETTINGS': this.push(this.settingsMenu()); if (first) this.setting(first, second); break;
+      case 'BROWSE': this.push(this.entryPanel(true)); break;
+      case 'EDIT': this.push(this.entryPanel(false)); break;
+      case 'UTILITY': this.push(this.utilitiesMenu()); if (first) await this.utility(first); break;
+      case 'COMMAND': this.push(this.commandPanel()); break;
+      case 'TUTORIAL': this.push(new TutorialScreen(this)); break;
+      case 'DTEST': await this.openDialogTest(rest); break;
+    }
+  }
+
+  /** Option 7, on the active logical screen. Another one can have a visit of its own. `path` is an option in it, such as 7.1. */
+  private async openDialogTest(path: string): Promise<void> {
+    if (this.stack.some((s) => this.tests.has(s))) throw new CommandError('Recursive Dialog Test', 'Dialog Test is active on this screen already');
+    const test = DialogTestSession.create(this.dialogTestPort(), { 4: openTables, 5: openLog, 7: openTraces, 8: openBreakpoints });
+    const menu = dialogTestMenu(test);
+    this.tests.set(menu, test);
+    const owner = this.active;
+    const screen = String(this.logicals.indexOf(owner) + 1);
+    this.traces.set(owner, { screen, trace: connectBreakpoints(test, { screen, hold: (make) => this.hold(owner, make) }) });
+    this.push(menu);
+    if (path && !(await test.open(path))) menu.message = note('Invalid option', `"${path}" is not an option of Dialog Test`, 'error');
+  }
+
+  /** A program waits at a breakpoint: like `display`, for the panel of the breakpoint and all that the user opens above it. */
+  private hold(owner: Logical, make: (done: (answer: StopAnswer) => void) => Screen): Promise<StopAnswer> {
+    const run = this.runner.runs.findLast((r) => r.screen === owner);
+    return new Promise((resolve) => {
+      const show = (): void => {
+        if (run?.stopped || this.cancelling.has(owner)) { resolve({ kind: 'cancel' }); return; }
+        const panel = make((answer) => {
+          if (answer.kind === 'cancel') this.cancelling.add(owner);
+          end(answer);
+        });
+        const wait: Wait = { base: panel, run, breakpoint: true, over: () => false, finish: () => end({ kind: 'cancel' }) };
+        const end = (answer: StopAnswer): void => {
+          if (!this.waits.includes(wait)) return;
+          this.waits = this.waits.filter((w) => w !== wait);
+          const at = owner.stack.indexOf(panel);
+          if (at >= 0) {
+            const above = owner.stack.slice(at + 1);
+            for (const s of above) if (s instanceof CommandScreen || s instanceof AiScreen) s.stop();
+            // The panels of Dialog Test belong to this stop, but a file with changes must stay.
+            owner.stack = [...owner.stack.slice(0, at), ...above.filter((s) => s instanceof EditScreen && s.dirty)];
+          }
+          resolve(answer);
+          if (!this.exited) this.options.onChange();
+        };
+        this.activate(owner);
+        this.waits.push(wait);
+        owner.stack.push(panel);
+        this.noteMenus();
+        this.queue = [];
+        this.unseen = true;
+        this.options.onChange();
+      };
+      if (this.prompt) this.held.push(show);
+      else show();
+    });
+  }
+
+  /**
+   * CANCEL at a breakpoint ends all programs of its screen, the innermost one first, and then Dialog
+   * Test. This is asked after each event. The event that started a program ends only when that has
+   * ended, so then the program under it, which waits at a breakpoint of its own, is the innermost one.
+   */
+  private async endCancelled(): Promise<void> {
+    for (const owner of [...this.cancelling]) {
+      const run = this.runner.runs.findLast((r) => r.screen === owner);
+      if (run) {
+        // Before a program goes on. One that waits for a file or a panel would take that as done, and go on to save its tables.
+        for (const r of this.runner.runs) if (r.screen === owner) this.runner.cancel(r);
+        for (const w of [...this.waits].reverse()) if (w.run === run) w.finish();
+      } else {
+        this.cancelling.delete(owner);
+        await this.endCancelledTest(owner);
+      }
+    }
+  }
+
+  /** No program runs any more on this screen: closes Dialog Test, unless a file in it has changes. */
+  private async endCancelledTest(owner: Logical): Promise<void> {
+    const at = owner.stack.findLastIndex((s) => this.tests.has(s));
+    if (at < 0) return;
+    this.activate(owner);
+    const file = owner.stack.findLast((s, i) => i > at && s instanceof EditScreen && s.dirty);
+    if (file) {
+      owner.stack = owner.stack.slice(0, owner.stack.indexOf(file) + 1);
+      file.message = note('Dialog canceled', 'This file has changes that are not saved. Leave it first, and then Dialog Test.', 'warning');
+      return;
+    }
+    const menu = await this.primaryMenu();
+    for (const s of owner.stack) if (s instanceof CommandScreen || s instanceof AiScreen) s.stop();
+    this.showMenu(menu);
+    menu.message = note('Dialog canceled', 'The program and Dialog Test have ended. Its tables were not saved.', 'warning');
+  }
+
+  /** What Dialog Test needs of the application. No part of it leads to a system command. */
+  private dialogTestPort(): DialogTestPort {
+    const owner = this.active;
+    return {
+      nav: this, dataFolder: this.options.state.folder, profile: this.menuHost.pools,
+      pad: () => this.settings.pad, panelFolders: () => this.settings.panelFolders, tableLibraries: () => this.tableLibraries(),
+      systemVariable: (name) => this.menuVariable(name),
+      newTables: () => this.runner.newTables(),
+      newContext: (pools, services) => {
+        const { session } = EditScreen.text('DIALOG TEST', [], this.services);
+        return new MacroContext(session, 1, '', '', pools, this.dialogHost, {
+          substituted: true, tables: () => ({ services, libraries: () => this.tableLibraries() }),
+          log: (short, long) => ispfLog(logFolder(this.options.state.folder)).message(short, long),
+          trace: () => {
+            const own = this.traces.get(owner);
+            return own && { trace: own.trace, context: own.trace.context, test: true };
+          },
+        });
+      },
+      runProgram: async (name, parameters, dialog) => {
+        const screen = EditScreen.text(`PROGRAM - ${name}`, [], this.services);
+        // A program that waits at a breakpoint uses the same tables. The rows that the user selected in it are still to come.
+        const restore = TableDisplays.of(dialog.tables).keep();
+        let rc: number | undefined;
+        try { rc = await this.runner.run(screen.session, name, parameters, undefined, dialog); } finally { restore(); }
+        // An error here is only the text that the runner makes for a high return code. That of SETMSG is none.
+        const { message } = screen;
+        return rc === undefined ? undefined : { rc, ...(message && message.severity !== 'error' && { message }) };
+      },
+      closeAbove: (screen) => this.closeAbove(screen),
+      menuFunction: (name, rest) => this.menuFunction(name, rest),
+      browse: (title, lines) => this.push(EditScreen.text(title, lines, this.services)),
+      tutorial: (topic) => this.help(topic),
+      testOption: async (path) => {
+        const { action } = await jumpTo(await loadPrimaryMenu(this.menuHost), path, (name) => loadSubmenu(this.menuHost, name));
+        return action.kind === 'function' && action.name === 'DTEST' ? action.rest : undefined;
+      },
+    };
+  }
+
+  /** Ends the visits to Dialog Test whose menu is gone, however it was closed, so that no table stays locked. */
+  private async endTests(): Promise<void> {
+    const open = new Set(this.exited ? [] : this.allScreens);
+    for (const [menu, test] of [...this.tests]) {
+      if (open.has(menu)) continue;
+      this.tests.delete(menu);
+      try { await test.end(); } catch (e) { this.fail(e); }
+    }
+  }
+
+  private tableLibraries(): TableLibraries {
+    const [output] = this.settings.tableFolders;
+    return { input: this.settings.tableFolders, ...(output !== undefined && { output }) };
+  }
+
+  /** END: a menu can name in ZPARENT which menu comes next. */
+  private async leaveMenu(): Promise<void> {
+    const top = this.stack.at(-1);
+    const parent = top && this.stack.length > 1 ? await this.menus.get(top)?.end() : undefined;
+    if (!top || !parent || this.chained.has(top)) { this.back(); return; }
+    // A menu that is already open is not opened twice: all above it closes.
+    const open = this.stack.findLastIndex((s) => s !== top && this.menus.get(s)?.name === parent);
+    if (open >= 0) { this.stack = this.stack.slice(0, open + 1); return; }
+    let next: Screen;
+    // A parent that is missing or broken must not keep the user here.
+    try { next = this.menuScreen(await loadSubmenu(this.menuHost, parent)); } catch { this.back(); return; }
+    this.chained.add(next);
+    this.stack = [...this.stack.slice(0, -1), next];
+  }
+
+  /** After each event: which primary menus the user sees, for the copyright text. */
+  private noteMenus(): void {
+    for (const { logical } of this.regions()) {
+      const top = logical.stack.at(-1);
+      this.visits.observe(logical, top && this.menus.get(top)?.name === PRIMARY_MENU ? top : undefined, this.runner.running);
     }
   }
 
@@ -777,42 +1290,62 @@ export class App implements AppPort, Navigator {
     return new FormScreen({ ...spec, pad: () => this.settings.pad }, this);
   }
 
-  private primaryMenu(): Screen {
-    let user = '';
-    try { user = userInfo().username.toUpperCase().slice(0, 8); } catch { /* no account entry */ }
-    const time = new Date().toTimeString().slice(0, 5);
-    return this.form({
-      title: 'ISPF/PDF PRIMARY OPTION MENU', topic: 'MENU',
-      rows: [
-        ' [[OPTION  ===>]] «cmd_______________________________________________________________»',
-        { aside: `USERID   - ${user}` },
-        { option: '0', name: 'ISPF PARMS', text: 'Specify terminal and user parameters', aside: `TIME     - ${time}` },
-        { option: '1', name: 'BROWSE', text: 'Display source data or output listings', aside: `TERMINAL - ${this.options.terminal}` },
-        { option: '2', name: 'EDIT', text: 'Create or change source data', aside: `PF KEYS  - ${this.settings.pfKeys}` },
-        { option: '3', name: 'UTILITIES', text: 'Perform utility functions', aside: `VERSION  - ${VERSION}` },
-        { option: '6', name: 'COMMAND', text: 'Enter system command, shell or REXX program' },
-        { option: 'T', name: 'TUTORIAL', text: 'Display information about ISPF/PDF' },
-        { option: 'X', name: 'EXIT', text: 'Terminate ISPF using log and list defaults' },
-        '',
-        ' Enter [[END]] command to terminate ISPF.',
-      ],
-      submit: async (form, command) => {
-        if (!command) return;
-        form.set('cmd', '');
-        try { await this.option(command.toUpperCase()); } catch (e) { form.set('cmd', command); throw e; }
-      },
+  private menuCalendar(): Calendar {
+    // In themes of one color, red is almost the same as white.
+    return new Calendar(() => this.settings.calendar, { reverse: () => /^(GREEN|AMBER)$/i.test(this.settings.theme) });
+  }
+
+  private async primaryMenu(): Promise<Screen> {
+    const menu = await loadPrimaryMenu(this.menuHost);
+    try { return this.menuScreen(menu); } catch (e) { return this.menuScreen(insteadOf(this.menuHost, e)); }
+  }
+
+  private menuScreen(menu: SelectionMenu): Screen {
+    const screen: FormScreen = this.form({
+      ...menuForm(menu, { calendar: this.menuCalendar(), open: (name) => loadSubmenu(this.menuHost, name), act: (form, selection) => this.choose(form, selection) }),
+      notice: () => (menu.name === PRIMARY_MENU ? this.visits.textFor(screen) : undefined),
+      ...(menu.name === PRIMARY_MENU ? { source: (width: number) => menu.from(width) } : {}),
     });
+    screen.message = menu.message;
+    this.menus.set(screen, menu);
+    return screen;
+  }
+
+  /** System variables of the menus, Dialog Test and all programs. `session` is the one in which a program runs. */
+  private menuVariable(name: string, session?: EditSession): string | undefined {
+    switch (name) {
+      case 'ZUSER': {
+        let user = process.env['USER'] ?? process.env['USERNAME'] ?? '';
+        try { user = userInfo().username; } catch { /* no account entry, as in some containers */ }
+        return user.toUpperCase().slice(0, 8);
+      }
+      case 'ZTIME': return new Date().toTimeString().slice(0, 5);
+      case 'ZDATE': {
+        const now = new Date();
+        return [now.getFullYear() % 100, now.getMonth() + 1, now.getDate()].map((n) => String(n).padStart(2, '0')).join('/');
+      }
+      case 'ZSCREEND': case 'ZSCREENW': {
+        // A macro of a file gets the size of its part of the window. A program without a file is on no panel.
+        // The file of an initial macro is not on a panel yet, but its session has its size already.
+        const own = session && (this.opening || this.allScreens.some((s) => s instanceof EditScreen && s.session === session)) ? session : this.size;
+        return String(name === 'ZSCREEND' ? own.rows : own.cols);
+      }
+      case 'ZTERM': return this.options.terminal;
+      case 'ZKEYS': return String(this.settings.pfKeys);
+      case 'ZVERSION': return VERSION;
+      default: return undefined;
+    }
   }
 
   private settingsMenu(): Screen {
     return this.form({
-      title: 'ISPF PARAMETER OPTIONS', topic: 'SETTINGS',
+      title: 'ISPF PARAMETER OPTIONS', topic: 'SETTINGS', calendar: this.menuCalendar(),
       rows: [
         ' [[OPTION  ===>]] «cmd_______________________________________________________________»',
         '',
         { option: '1', name: 'TERMINAL', text: 'Specify terminal characteristics' },
         { option: '3', name: 'PF KEYS', text: `Specify PF keys (${this.settings.pfKeys} PF keys)` },
-        { option: '4', name: 'DISPLAY', text: 'Specify screen colors' },
+        { option: '4', name: 'DISPLAY', text: 'Specify screen colors and calendar' },
         { option: '6', name: 'SUBMIT', text: 'Specify submit options' },
         { option: '7', name: 'ENVIRON', text: 'Specify library folder, macro folders and REXX' },
         { option: '8', name: 'AI', text: 'Specify AI settings' },
@@ -859,8 +1392,8 @@ export class App implements AppPort, Navigator {
         ' ENTER KEY         ===> «enter»     (ISPF - Process commands)',
         '                                    (LINE - Start a new line in the data)',
         ' INSERT MODE       ===> «insert»    (YES or NO - for the editor; panels type over)',
-        ' CONFIRM LEAVE     ===> «leave»     (YES - Ask before leaving a changed file)',
-        '                                    (NO  - AUTOSAVE of the profile decides)',
+        ' CONFIRM LEAVE     ===> «leave»     (YES - Ask to save when AUTOSAVE is OFF)',
+        '                                    (NO  - END wants SAVE or CANCEL first)',
         '',
         ' Press [[ENTER]] to save, or [[END]] to leave without saving.',
       ],
@@ -893,7 +1426,7 @@ export class App implements AppPort, Navigator {
 
   private displayPanel(): Screen {
     return this.form({
-      title: 'DISPLAY CHARACTERISTICS', topic: 'SETTINGS', focus: 'theme', values: { theme: this.settings.theme },
+      title: 'DISPLAY CHARACTERISTICS', topic: 'SETTINGS', focus: 'theme', values: { theme: this.settings.theme, calendar: this.settings.calendar ? 'YES' : 'NO' },
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
@@ -901,12 +1434,17 @@ export class App implements AppPort, Navigator {
         '',
         ...THEMES.map((t) => `                        [[${t.id.padEnd(8)}]] - ${t.name}`),
         '',
+        ' SHOW CALENDAR     ===> «calendar»  (YES or NO - On the menus, where there is room)',
+        '',
         ' Press [[ENTER]] to save, or [[END]] to leave without saving.',
       ],
       submit: async (form) => {
         const theme = THEMES.find((t) => t.id === form.get('theme').toUpperCase());
         if (!theme) return form.fail('theme', 'Unknown theme', `Themes: ${THEMES.map((t) => t.id).join(', ')}`);
+        const calendar = form.get('calendar').toUpperCase();
+        if (!/^(Y|YES|N|NO)$/.test(calendar)) return form.fail('calendar', 'Enter YES or NO');
         this.settings.theme = theme.id;
+        this.settings.calendar = calendar.startsWith('Y');
         if (this.persist()) form.message = note('Settings saved');
       },
     });
@@ -916,16 +1454,20 @@ export class App implements AppPort, Navigator {
     const s = this.settings;
     return this.form({
       title: 'ENVIRON SETTINGS', topic: 'SETTINGS', focus: 'root',
-      values: { root: s.libraryRoot, rexx: s.rexxPath, macros: s.macroFolders.join(', '), panels: s.panelFolders.join(', '), engine: /^regina$/i.test(s.rexxEngine) ? 'REGINA' : s.rexxEngine },
+      values: { root: s.libraryRoot, rexx: s.rexxPath, macros: s.macroFolders.join(', '), clists: s.clistFolders.join(', '), panels: s.panelFolders.join(', '), tables: s.tableFolders.join(', '), engine: /^regina$/i.test(s.rexxEngine) ? 'REGINA' : s.rexxEngine },
       rows: [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
         ' LIBRARY FOLDER    ===> «root______________________________________________»',
         '                        (P53.WORK.JCL(TEST) is P53/WORK/JCL/TEST in it)',
-        ' MACRO FOLDERS     ===> «macros____________________________________________»',
+        ' REXX FOLDERS      ===> «macros____________________________________________»',
         '                        (Separate several folders with commas)',
+        ' CLIST FOLDERS     ===> «clists____________________________________________»',
+        '                        (Searched after the REXX folders)',
         ' PANEL FOLDERS     ===> «panels____________________________________________»',
         '                        (Panels of ISPEXEC DISPLAY; messages in their msgs)',
+        ' TABLE FOLDERS     ===> «tables____________________________________________»',
+        '                        (ISPF tables; new ones go to the first folder)',
         ' REXX ENGINE       ===> «engine____________________________________________»',
         '                        (REGINA, or the path of an engine program)',
         ' REXX LIBRARY      ===> «rexx______________________________________________»',
@@ -944,8 +1486,11 @@ export class App implements AppPort, Navigator {
         s.libraryRoot = path(form.get('root'));
         // Another engine gets this text as it was typed.
         s.rexxPath = regina && form.get('rexx') ? path(form.get('rexx')) : form.get('rexx');
-        s.macroFolders = form.get('macros').split(',').map((m) => m.trim()).filter(Boolean).map(path);
-        s.panelFolders = form.get('panels').split(',').map((m) => m.trim()).filter(Boolean).map(path);
+        const folders = (field: string): string[] => form.get(field).split(',').map((m) => m.trim()).filter(Boolean).map(path);
+        s.macroFolders = folders('macros');
+        s.clistFolders = folders('clists');
+        s.panelFolders = folders('panels');
+        s.tableFolders = folders('tables');
         if (this.persist()) form.message = note('Settings saved');
       },
     });
@@ -1101,14 +1646,20 @@ export class App implements AppPort, Navigator {
     return resolveTarget(name, this.library, near.path ? dirname(near.path) : this.options.cwd);
   }
 
-  private async edit(target: Target, options: OpenOptions & { source?: string; profile?: string; macro?: string } = {}): Promise<void> {
-    if (!options.browse) await this.inUse(target.path);
+  private async edit(target: Target, options: OpenOptions & { source?: string; profile?: string; macro?: string; origin?: MacroOrigin } = {}): Promise<void> {
+    if (!options.browse) {
+      // Else a CLIST could change the text in an initial macro, and END of the user would save it.
+      if (options.origin?.restricted) await this.refuseProtected(target.path);
+      await this.inUse(target.path);
+    }
     this.opening++;
+    if (!options.browse) this.toEdit.push(target.path);
     let screen: EditScreen;
     try {
       screen = await EditScreen.open(target, this.services, { ...options, ...this.size });
     } finally {
       this.opening--;
+      if (!options.browse) this.toEdit.splice(this.toEdit.indexOf(target.path), 1);
     }
     // An initial macro may have ended the session already.
     if (screen.session.closed) {
@@ -1201,48 +1752,59 @@ export class App implements AppPort, Navigator {
       this.unseen = true;
       this.options.onChange();
     }
+    const run = this.runner.runOf(screen.session);
+    // Escape came while the file was opened, or its initial macro was cancelled at a breakpoint. It stays, but no macro waits for it.
+    if (run?.stopped || this.cancelling.has(owner)) return 4;
     await new Promise<void>((resolve) => {
       const wait: Wait = {
-        base, pumping: false,
+        base, run,
         over: () => !base || !owner.stack.includes(base) || owner.stack.at(-1) === base,
         finish: () => { this.waits = this.waits.filter((w) => w !== wait); resolve(); },
       };
       this.waits.push(wait);
       this.settleWaits();
+      // Keys that came while the macro worked are for the file now.
+      void this.pump();
     });
     return verb === 'EDIT' && this.saves === saves ? 4 : 0;
   }
 
   private async openNested(screen: EditScreen, verb: 'EDIT' | 'VIEW' | 'BROWSE', name: string): Promise<void> {
     const browse = verb !== 'EDIT';
+    // The initial macros of files that a CLIST opens have its restrictions, also when the user picks the file in a list.
+    const origin = this.runner.originOf(screen.session);
+    const options = { browse, ...(origin && { origin }) };
     if (!name) { this.push(this.entryPanel(browse, verb)); return; }
     const near = screen.target;
     const ds = /^(.*)\(.*\)$/.exec(near.name)?.[1];
     if (/[*%]/.test(name)) {
       // A member pattern shows a member list, of this library or of a data set in quotes.
       const quoted = parseDataSet(name);
-      if (quoted?.member) await this.memberList([{ qualifiers: quoted.qualifiers }], quoted.member, { browse });
-      else if (ds && /^[\w@#$*%-]{1,8}$/.test(name)) await this.memberList([{ qualifiers: ds.split('.') }], name, { browse });
+      if (quoted?.member) await this.memberList([{ qualifiers: quoted.qualifiers }], quoted.member, options);
+      else if (ds && /^[\w@#$*%-]{1,8}$/.test(name)) await this.memberList([{ qualifiers: ds.split('.') }], name, options);
       else throw new CommandError('Invalid name', 'Patterns with * and % select members of a library; this file is not a member');
       return;
     }
     const target = await this.locate(name, near);
-    if (!(await this.openFolder(target.path, browse ? 'B' : 'E'))) await this.edit(target, { browse });
+    if (!(await this.openFolder(target.path, browse ? 'B' : 'E', options))) await this.edit(target, options);
   }
 
   /**
-   * ISPEXEC DISPLAY: shows the panel on the active screen until the user presses Enter without
+   * ISPEXEC DISPLAY and TBDISPL: shows the panel on the screen of the program until the user presses Enter without
    * a message, or END. Keys that were typed before it was drawn are not for it.
    */
-  private display(run: PanelRun, popup: PopupPlace | undefined): Promise<DialogResult> {
+  private display(session: EditSession, popup: PopupPlace | undefined, make: (options: PanelOptions) => Screen): Promise<DialogResult> {
+    const program = this.runner.runOf(session);
     return new Promise((resolve) => {
-      const owner = this.active;
-      const panel: PanelScreen = new PanelScreen(run, this, {
+      // A program that Escape stopped can still ask for a panel while it ends.
+      if (program?.stopped) { resolve({ rc: 8 }); return; }
+      const owner = this.screenOf(program);
+      const panel: Screen = make({
         pad: () => this.settings.pad, ...(popup ? { popup } : {}),
         below: () => { const own = this.ownerOf(panel).stack; return own[own.indexOf(panel) - 1]; },
         done: (result) => end(result),
       });
-      const wait: Wait = { base: panel, pumping: false, over: () => false, finish: () => end({ rc: 8 }) };
+      const wait: Wait = { base: panel, run: program, over: () => false, finish: () => end({ rc: 8 }) };
       const end = (result: DialogResult): void => {
         if (!this.waits.includes(wait)) return;
         this.waits = this.waits.filter((w) => w !== wait);
@@ -1252,13 +1814,17 @@ export class App implements AppPort, Navigator {
       };
       this.waits.push(wait);
       owner.stack.push(panel);
+      // The macro can have gone to another screen with SWAP.
+      this.activate(owner);
+      // The key that opened it is not done yet, and its first key can close it again.
+      this.noteMenus();
       this.queue = [];
       this.unseen = true;
       this.options.onChange();
     });
   }
 
-  private async openMember(sets: readonly DataSet[], member: string, options: { browse: boolean; profile?: string; macro?: string }): Promise<void> {
+  private async openMember(sets: readonly DataSet[], member: string, options: ListOptions & { browse: boolean }): Promise<void> {
     const first = await memberTarget(this.library, sets[0]!, member);
     for (const ds of sets) {
       const t = await memberTarget(this.library, ds, member);
@@ -1430,6 +1996,28 @@ export class App implements AppPort, Navigator {
       const inside = (await real(s.target.path)).startsWith((await real(path)) + sep);
       if (inside || (await sameFile(s.target.path, path))) throw new CommandError('File in use', `${s.target.path} is being ${s.session.readOnly ? 'shown' : 'edited'}`);
     }
+  }
+
+  /** Why a CLIST must not write a file now. `id` is what fileId gives for it: that also knows a file by its other names. */
+  private async whyInUse(path: string, id: string): Promise<string | undefined> {
+    try {
+      await this.inUse(path);
+    } catch (e) {
+      if (e instanceof CommandError) return e.long;
+      throw e;
+    }
+    for (const own of [...this.openFiles, ...this.toEdit]) if (await fileId(own) === id) return `${own} is being edited`;
+    return undefined;
+  }
+
+  /** A CLIST must not change the files of the editor with ISREDIT either, nor may a program that it calls. The user may. */
+  private async protect(screen: EditScreen, path: string): Promise<void> {
+    if (this.runner.originOf(screen.session)?.restricted) await this.refuseProtected(path);
+  }
+
+  private async refuseProtected(path: string): Promise<void> {
+    const why = await whyProtected({ protectedPaths: this.protectedPaths() }, path);
+    if (why) throw new CommandError('File is protected', why, 12);
   }
 
   private confirmDelete(path: string): Screen {
@@ -1802,7 +2390,7 @@ export class App implements AppPort, Navigator {
       rows: (cols) => [
         ' [[COMMAND ===>]] «cmd_______________________________________________________________»',
         '',
-        cols > 73 ? ' ENTER SYSTEM COMMAND, A SHELL SUCH AS BASH, OR %NAME FOR A REXX PROGRAM:' : ' COMMAND, SHELL OR %REXX PROGRAM:',
+        cols > 73 ? ' ENTER SYSTEM COMMAND, A SHELL SUCH AS BASH, OR %NAME FOR REXX OR CLIST:' : ' COMMAND, SHELL, %REXX OR %CLIST:',
         '',
         ' ===> «line__________________________________________________________________»',
         '',
@@ -1831,57 +2419,172 @@ export class App implements AppPort, Navigator {
     };
   }
 
-  private async runProgram(name: string, args: string): Promise<void> {
-    // A REXX program outside the editor gets an empty, read-only session.
-    const screen = EditScreen.text(`REXX - ${name}`, [], this.services);
-    const rc = await this.runner.run(screen.session, name, args);
-    if (rc === undefined) throw new CommandError('Program not found', `${name} is not in the macro folders: ${this.settings.macroFolders.join(', ')}`);
-    this.output.push('', `*** Return code ${rc}`);
+  /** A REXX program or a CLIST for option 6, or for a menu, which says nothing after a good end. */
+  private async runProgram(name: string, args: string, menu = false): Promise<void> {
+    // A program outside the editor gets an empty, read-only session.
+    const screen = EditScreen.text(`PROGRAM - ${name}`, [], this.services);
+    // The return code belongs to the output, so that waits for it.
+    const home = this.active;
+    const output = this.outputFor(screen.session, home);
+    output.held = true;
+    let rc: number | undefined;
+    try {
+      rc = await this.runner.run(screen.session, name, args);
+      if (rc === undefined) throw new CommandError('Program not found', `${name} is not in the program folders: ${[...this.settings.macroFolders, ...this.settings.clistFolders].join(', ')}`);
+      if (!menu) output.lines.push('', `*** Return code ${rc}`);
+    } finally {
+      output.held = false;
+    }
+    // The session goes away, but the message of SETMSG is for the user.
+    const message = screen.message ?? (menu && rc !== 0 ? note(`${name} RC=${rc}`, `${name} ended with return code ${rc}`, rc >= 8 ? 'error' : 'warning') : undefined);
+    const top = (this.logicals.includes(home) ? home : this.active).stack.at(-1);
+    if (top && message) top.message = message;
   }
 
-  private async runMacro(s: EditSession, name: string, args: string): Promise<number | undefined> {
-    return this.runner.run(s, name, args);
+  private async runMacro(screen: EditScreen, name: string, args: string, origin: MacroOrigin | undefined): Promise<number | undefined> {
+    const { path } = screen.target;
+    if (path) this.macroPaths.set(screen.session, dirname(path));
+    return this.runner.run(screen.session, name, args, origin);
+  }
+
+  /** What a CLIST must not change: the programs that the editor starts, and its settings. */
+  private protectedPaths(): string[] {
+    const { helper } = this.options;
+    const { rexxEngine, rexxPath } = this.settings;
+    const [, script = ''] = process.argv;
+    // The program for option 6 is next to the REXX helper. Of Regina every place counts, also where no library is yet.
+    return [isAbsolute(helper) ? dirname(helper) : helper, process.execPath, isAbsolute(script) ? script : '', this.options.state.folder, process.env['ISPF_PTY_HELPER'] ?? '', isAbsolute(rexxEngine) ? rexxEngine : '', isAbsolute(rexxPath) ? rexxPath : '', ...libraryCandidates()];
+  }
+
+  private outputFor(session: EditSession, screen: object): Output {
+    let own = this.outputs.get(session);
+    if (!own) this.outputs.set(session, own = { screen, lines: [], size: 0, clist: false, halted: false, held: false });
+    return own;
+  }
+
+  private outputOf(run: MacroRun): Output {
+    return this.outputFor(run.session, run.screen);
   }
 
   /** SAY. A loop must not fill the memory, so the output has a limit. */
-  private say(text: string): void {
-    if (this.outputSize > MAX_OUTPUT) return;
-    this.outputSize += text.length + 50;
-    this.output.push(this.outputSize > MAX_OUTPUT ? '*** The output was cut off here' : text);
+  private say(text: string, run: MacroRun): void {
+    const output = this.outputOf(run);
+    if (run.language === 'CLIST') output.clist = true;
+    if (output.size > MAX_OUTPUT) return;
+    output.size += text.length + 50;
+    output.lines.push(output.size > MAX_OUTPUT ? '*** The output was cut off here' : text);
   }
 
-  /** Shows what a macro wrote with SAY, after it has ended. */
+  /** Shows what programs wrote with SAY, after they have ended, each on the screen where it was started. */
   private showOutput(): void {
-    if (!this.output.length || this.runner.running) return;
-    const lines = this.halted ? this.output.filter((l) => !/^\s*\d+ \+\+\+ |^Error 4 running /.test(l)) : this.output;
-    this.halted = false;
-    this.output = [];
-    this.outputSize = 0;
-    if (!lines.length) return;
-    const top = this.stack.at(-1);
-    if (top instanceof CommandScreen) { top.show(lines, this.outputOptions(top)); return; }
-    this.push(EditScreen.text('REXX OUTPUT', lines, this.services));
+    for (const [session, output] of [...this.outputs]) {
+      if (output.held || this.runner.runs.some((run) => run.session === session)) continue;
+      this.outputs.delete(session);
+      const lines = output.halted ? output.lines.filter((l) => !/^\s*\d+ \+\+\+ |^Error 4 running /.test(l)) : output.lines;
+      if (!lines.length) continue;
+      const { stack } = this.logicals.find((l) => l === output.screen) ?? this.active;
+      const top = stack.at(-1);
+      if (top instanceof CommandScreen) top.show(lines, this.outputOptions(top));
+      else stack.push(EditScreen.text(output.clist ? 'PROGRAM OUTPUT' : 'REXX OUTPUT', lines, this.services));
+    }
   }
 
-  /** PULL: shows the output so far and waits for one line. */
-  private ask(): Promise<string> {
-    const recent = this.output.slice(-12);
+  /** PULL, and READ of a CLIST: shows the output so far and waits for one line. Undefined when the user cancels. */
+  private ask(run: MacroRun): Promise<string | undefined> {
+    const recent = (this.outputs.get(run.session)?.lines ?? []).slice(-12);
+    return this.question(run, run.language === 'CLIST' ? 'PROGRAM INPUT' : 'REXX INPUT', recent.map((t): FormRow => ({ plain: ` ${t}`, fg: 'blue' })));
+  }
+
+  /** DELETE in a CLIST, which cannot be undone. */
+  private async askDelete({ shown, folder }: DeleteQuestion, run: MacroRun): Promise<'yes' | 'no' | 'all' | undefined> {
+    const answer = await this.question(run, 'CONFIRM DELETE', [
+      { plain: ` A CLIST wants to delete this ${folder ? 'empty folder' : 'file'}. It does not go to the trash.` },
+      '',
+      { plain: ` ${shown}` },
+      '',
+      ' Type YES to delete it, ALL to delete also all others that this CLIST wants to delete, or NO.',
+    ], ['YES', 'ALL', 'NO']);
+    return answer === 'YES' ? 'yes' : answer === 'ALL' ? 'all' : answer === 'NO' ? 'no' : undefined;
+  }
+
+  private async askReplace({ name, path, library }: SaveConflict, run: MacroRun | undefined, ending = false): Promise<boolean> {
+    if (!run) return false;
+    return await this.question(run, 'CONFIRM REPLACE', [
+      { plain: ` Table ${name}${library ? ` in library ${library}` : ''} was changed on the disk since it was opened.` },
+      ...(path === undefined ? [] : ['', { plain: ` ${path}` }]),
+      '',
+      ending
+        ? ' Type YES to replace what is there now, or NO to save the table of this program under another name.'
+        : ' Type YES to replace what is there now, or NO to leave it. Then the changes of this program are not saved.',
+    ], ['YES', 'NO'], ending) === 'YES';
+  }
+
+  private async askSave(tables: readonly DialogTable[], run: MacroRun): Promise<boolean> {
+    return await this.question(run, 'UNSAVED TABLES', [
+      ' The program ended without saving its changes of:',
+      '',
+      ...tables.map(({ name, rows }) => ({ plain: ` ${name} (${rows} row${rows === 1 ? '' : 's'})` })),
+      '',
+      ' Type YES to save them, or NO to drop them.',
+    ], ['YES', 'NO'], true) === 'YES';
+  }
+
+  /**
+   * A panel of a program with one input field. With `answers` only those can be typed, and they come
+   * back in upper case. A program that was stopped gets no answer, except when it is `late`: that is
+   * for questions after its end. Questions never cover each other: one waits until those before it are answered.
+   */
+  private question(run: MacroRun, title: string, below: readonly FormRow[], answers?: readonly string[], late = false): Promise<string | undefined> {
     return new Promise((resolve) => {
-      this.prompt = resolve;
-      const form: Screen = this.form({
-        title: 'REXX INPUT', topic: 'MACROS', focus: 'line',
-        rows: ['', ' ===> «line__________________________________________________________________»', '', ...recent.map((t): FormRow => ({ plain: ` ${t}`, fg: 'blue' }))],
-        submit: async (f) => {
-          const answer = f.raw('line');
-          this.prompt = undefined;
-          this.stack.pop();
-          resolve(answer);
+      const waited = this.prompt !== undefined;
+      let form: Screen | undefined;
+      const question: Question = {
+        run,
+        void: () => run.stopped && !late,
+        show: () => {
+          const owner = this.screenOf(run);
+          const elsewhere = owner !== this.active;
+          this.activate(owner);
+          form = this.form({
+            title, topic: 'MACROS', focus: 'line',
+            rows: ['', ' ===> «line__________________________________________________________________»', '', ...below],
+            submit: async (f) => {
+              const answer = answers ? f.get('line').toUpperCase() : f.raw('line');
+              if (answers && !answers.includes(answer)) return f.fail('line', `Enter ${answers.join(' or ')}`, `Type ${answers.join(' or ')}, or press F3`);
+              question.answer(answer);
+            },
+          });
+          this.push(form);
+          this.noteMenus();
+          // Keys that were typed ahead are for READ and PULL, but must not answer a question that nobody
+          // has seen, nor go to a program on another screen than they were typed on.
+          if (answers || waited || elsewhere) { this.queue = []; this.unseen = true; }
+          this.options.onChange();
+          void this.pump();
         },
-      });
-      this.push(form);
-      this.options.onChange();
-      void this.answer();
+        answer: (text) => {
+          if (this.prompt === question) this.prompt = undefined;
+          for (const l of this.logicals) if (form && l.stack.includes(form)) l.stack = l.stack.filter((x) => x !== form);
+          resolve(text);
+          this.nextQuestion();
+        },
+      };
+      this.questions.push(question);
+      this.nextQuestion();
     });
+  }
+
+  private nextQuestion(): void {
+    while (!this.prompt) {
+      const next = this.questions.shift();
+      if (!next) {
+        for (const show of this.held.splice(0)) show();
+        return;
+      }
+      if (next.void()) { next.answer(undefined); continue; }
+      this.prompt = next;
+      next.show();
+    }
   }
 }
 
@@ -1927,7 +2630,7 @@ const HITS: readonly ListColumns<HitItem>[] = [
   { heading: '', width: 0, detail: () => '' },
 ];
 
-type ListOptions = { readonly profile?: string; readonly macro?: string };
+type ListOptions = { readonly profile?: string; readonly macro?: string; readonly origin?: MacroOrigin };
 
 /** Panel rows for a file: its name and its folder, each in as many rows as it needs. */
 function showPath(path: string): { plain: string }[] {

@@ -1,0 +1,33 @@
+)ATTR
+  @ TYPE(OUTPUT) INTENS(LOW) CAPS(OFF)
+  # TYPE(INPUT)  INTENS(HIGH) CAPS(ON)
+  ! TYPE(INPUT)  INTENS(HIGH) CAPS(OFF)
+)BODY EXPAND(\\)
+%\-\  EXAMPLE CLIST - ROLODEX  \-\
+%COMMAND ===>!ZCMD                                            \ \%SCROLL ===>_AMT +
++
++Commands:%ADD+a card,%LOCATE+last name.  Rows:%S+show,%E+edit,%D+delete.
++
+%S  LAST NAME        FIRST NAME      TITLE          PHONE
+)MODEL
+#Z+@RLAST           @RFIRST         @RTITLE        @RPHONE
+)INIT
+  .ZVARS = '(SEL)'
+  .CURSOR = ZCMD
+  IF (&AMT = ' ')
+    &AMT = PAGE
+)PROC
+  &VERB = TRUNC(&ZCMD,' ')
+  &LARG = .TRAIL
+  &VERB = UPPER(VERB)
+  &VERB = TRANS(&VERB A,ADD ADD,ADD NEW,ADD L,LOCATE LOC,LOCATE LOCATE,LOCATE
+                ' ',' ' *,'?')
+  IF (&VERB = '?')
+    .MSG = ROLO007
+  IF (&VERB = LOCATE)
+    VER (&LARG,NONBLANK,MSG=ROLO008)
+    &LARG = UPPER(LARG)
+  IF (&ZTDSELS ^= '0000')
+    VER (&SEL,NONBLANK)
+    VER (&SEL,LIST,S,E,D)
+)END

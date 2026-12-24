@@ -167,12 +167,13 @@ describe('SEARCH-FOR panel', () => {
   it('keeps the active field in view in a low window', async () => {
     // SPLIT at the cursor in row 5 leaves five rows for the panel.
     const low = new Driver({ a: 'a' });
-    await low.send({ type: 'text', text: '=3.14' }, low.key('Enter'), ...Array.from({ length: 2 }, () => low.key('Down')));
+    await low.send({ type: 'text', text: '=3.14' }, low.key('Enter'), { type: 'mouse', action: 'down', at: { row: 5, col: 30 } });
     await low.send({ type: 'function', number: 2 }, { type: 'function', number: 9 });
     expect(frameText(low.app.render())[5]).toMatch(/^\. \. /);
     expect(low.atCursor).not.toMatch(/^\. /);
     for (const label of ['EXCLUDE FILES', 'EXCLUDE TEXT', 'CHANGED FROM', 'SIZE FROM', 'EXACT CASE']) {
-      await low.send(low.key('Down'));
+      // Tab goes to the next field and scrolls to it. Down would leave this part at its last row.
+      for (let i = 0; i < 10 && !low.line(low.app.render().cursor.row).includes(label); i++) await low.send(low.key('Tab'));
       const { cursor } = low.app.render();
       expect(cursor.row).toBeLessThan(5);
       expect(low.line(cursor.row)).toContain(label);

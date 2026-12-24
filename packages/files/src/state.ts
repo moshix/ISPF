@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, platform } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { defaultProfile, type EditProfile } from '@ispf/core';
@@ -9,12 +9,14 @@ export interface Settings {
   /** ADAPT follows the window; otherwise ROWSxCOLS. */
   screen: string;
   theme: string;
+  /** Show a calendar on the menus. */
+  calendar: boolean;
   pfKeys: 12 | 24;
   /** Changed function keys, by number. */
   keys: Record<string, string>;
   enterMode: 'ispf' | 'newline';
   insertMode: boolean;
-  /** Ask what to do with unsaved changes when the user leaves a file. Otherwise AUTOSAVE decides. */
+  /** With AUTOSAVE OFF, ask what to do with unsaved changes when the user leaves a file. Otherwise END wants SAVE or CANCEL first. */
   confirmLeave: boolean;
   pad: string;
   delimiter: string;
@@ -24,9 +26,14 @@ export interface Settings {
   rexxEngine: string;
   /** Path of the engine's library; for Regina, empty searches the usual places. */
   rexxPath: string;
+  /** Folders with REXX programs, searched from left to right and before those with CLISTs. */
   macroFolders: string[];
+  /** Folders with CLISTs. A file in one of them is a CLIST, also without the extension .clist. */
+  clistFolders: string[];
   /** Folders with panel definitions for ISPEXEC DISPLAY; the msgs folder in each one has the messages. */
   panelFolders: string[];
+  /** Folders with ISPF tables. New tables go to the first one. */
+  tableFolders: string[];
   /** Model for the AI command; empty uses the default one. */
   aiModel: string;
   /** Last values typed on the entry panels. */
@@ -72,14 +79,22 @@ export class StateStore {
 
   constructor(readonly folder = stateFolder()) {
     const defaults: Settings = {
-      screen: 'ADAPT', theme: 'CLASSIC', pfKeys: 24, keys: {}, enterMode: 'ispf', insertMode: true, confirmLeave: true, pad: ' ', delimiter: ';',
+      screen: 'ADAPT', theme: 'CLASSIC', calendar: false, pfKeys: 24, keys: {}, enterMode: 'ispf', insertMode: true, confirmLeave: true, pad: ' ', delimiter: ';',
       libraryRoot: join(homedir(), 'ispf-data'), extensions: {}, rexxEngine: 'regina', rexxPath: '',
-      macroFolders: [join(folder, 'macros')], panelFolders: [join(folder, 'panels')], aiModel: '', fields: {}, submit: submitDefaults(folder),
+      macroFolders: [join(homedir(), '.rexx')], clistFolders: [join(homedir(), '.clist')], panelFolders: [join(folder, 'panels')], tableFolders: [join(folder, 'tables')], aiModel: '', fields: {}, submit: submitDefaults(folder),
     };
-    this.settings = { ...defaults, ...this.read<Partial<Settings>>('settings.json', {}) };
+    const stored = this.read<Partial<Settings>>('settings.json', {});
+    this.settings = { ...defaults, ...stored };
+    // Up to 1.0 this folder was the default. Macros that are in it must go on working. A file with
+    // CLIST folders is newer, so there the same folder is what the user chose.
+    const old = join(folder, 'macros');
+    const moved = !stored.clistFolders && (!stored.macroFolders || (stored.macroFolders.length === 1 && stored.macroFolders[0] === old));
+    if (moved) this.settings.macroFolders = [...defaults.macroFolders, ...(existsSync(old) ? [old] : [])];
     // A file edited by hand can lack parts of it, or have values of the wrong type.
     this.settings.submit = readSubmit(this.settings.submit, folder);
     this.known = structuredClone(this.settings);
+    // So that the next save writes the new folders: with the CLIST folders in the file they are not worked out again.
+    if (moved) this.known.macroFolders = [];
     this.profiles = this.read('profiles.json', {});
   }
 
@@ -134,7 +149,9 @@ export class StateStore {
   saveVariables(values: Record<string, string>): void {
     // Write only what changed here: another editor may have stored other variables.
     const changed = Object.entries(values).filter(([k, v]) => this.knownVariables[k] !== v);
-    this.write('variables.json', { ...this.read<Record<string, string>>('variables.json', {}), ...Object.fromEntries(changed) });
+    // A variable that was deleted here goes from the file too, but not one that only the other editor knows.
+    const kept = Object.entries(this.read<Record<string, string>>('variables.json', {})).filter(([k]) => Object.hasOwn(values, k) || !Object.hasOwn(this.knownVariables, k));
+    this.write('variables.json', Object.fromEntries([...kept, ...changed]));
     this.knownVariables = { ...values };
   }
 

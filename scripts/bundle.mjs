@@ -4,6 +4,7 @@ import { chmodSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { builtInFiles } from './builtinfiles.mjs';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const outfile = join(root, 'dist', 'ispf.mjs');
@@ -17,6 +18,7 @@ await build({
   format: 'esm',
   target: 'node22',
   banner: { js: '#!/usr/bin/env node' },
+  define: builtInFiles(),
   logLevel: 'warning',
 });
 chmodSync(outfile, 0o755);

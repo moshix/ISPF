@@ -6,8 +6,8 @@ import { decodeBytes } from '@ispf/core';
 import { programEnvironment } from './environment.ts';
 import type { MacroHost, MacroOutcome, MacroRequest, RexxEngine } from './engine.ts';
 
-/** Usual places of the Regina library. */
-function libraryCandidates(): string[] {
+/** Usual places of the Regina library. A CLIST must not create a file in any of them, because the first one that exists is loaded. */
+export function libraryCandidates(): string[] {
   if (platform() === 'darwin') return ['/usr/local/lib/libregina.dylib', '/opt/homebrew/lib/libregina.dylib', join(homedir(), 'lib/libregina.dylib')];
   if (platform() === 'win32') {
     const path = (process.env['PATH'] ?? '').split(delimiter).filter((p) => isAbsolute(p));
@@ -68,6 +68,9 @@ const NOT_AN_ENGINE = 'This program does not follow the messages of a REXX engin
  * which docs/rexx-engines.md describes.
  */
 export class ProgramEngine implements RexxEngine {
+  /** An engine that is not ours can promise anything, and one that ignores the wish would run the program with a shell. */
+  readonly restricts: boolean = false;
+
   constructor(readonly id: string, private readonly program: string, private readonly library = '') {}
 
   /** First argument of the program. Throws a message for the user when the engine cannot run. */
@@ -78,6 +81,10 @@ export class ProgramEngine implements RexxEngine {
   run(request: MacroRequest, host: MacroHost, signal: AbortSignal): Promise<MacroOutcome> {
     return new Promise((resolve, reject) => {
       if (signal.aborted) { resolve({ kind: 'cancelled' }); return; }
+      if (request.restricted && !this.restricts) {
+        resolve({ kind: 'engineFailure', message: `The REXX engine ${this.id} cannot keep a program from using the system shell, so it does not run one that a CLIST calls` });
+        return;
+      }
       if (!existsSync(this.program)) {
         resolve({ kind: 'engineFailure', message: `The REXX engine is missing: ${this.program}` });
         return;
@@ -107,6 +114,7 @@ export class ProgramEngine implements RexxEngine {
       let executing = false;
       let failed: number | undefined;
       let variables: ((values: string[]) => void) | undefined;
+      let listed: ((flat: string[]) => void) | undefined;
       let timer: NodeJS.Timeout | undefined;
 
       const send = (type: string, body: readonly string[]): void => { if (!done) child.stdin.write(frame(type, body)); };
@@ -117,6 +125,9 @@ export class ProgramEngine implements RexxEngine {
         clearTimeout(timer);
         signal.removeEventListener('abort', halt);
         kill(child);
+        // No answer comes any more. Without one the command, and a CLIST that waits for it, would hang.
+        variables?.([]);
+        listed?.([]);
         act();
       };
       const halt = (): void => {
@@ -138,18 +149,35 @@ export class ProgramEngine implements RexxEngine {
             // The engine must wait for R before its next command.
             if (executing) { broken(); return; }
             executing = true;
+            let over = false;
+            let listing: Promise<ReadonlyMap<string, string>> | undefined;
+            const list = (): Promise<ReadonlyMap<string, string>> => listing ??= new Promise((ok) => {
+              // After R the engine runs the program again and cannot answer.
+              if (done || over) { ok(new Map()); return; }
+              listed = (flat) => {
+                listed = listing = undefined;
+                ok(new Map(Array.from({ length: flat.length >> 1 }, (_, i) => [flat[i * 2]!, flat[i * 2 + 1]!])));
+              };
+              send('N', []);
+            });
             const result = await host.execute({
               environment: body[0] ?? '', text: body[1] ?? '',
+              // An empty answer means no value for every name. A command can go on after the engine has ended.
               getVariables: (names) => new Promise((ok) => {
+                if (done) { ok(names.map(() => undefined)); return; }
                 variables = (flat) => ok(names.map((_n, i) => (flat[i * 2] === '1' ? flat[i * 2 + 1] : undefined)));
                 send('G', names);
               }),
+              // An engine that does not know N would end the program, so it must say that it does.
+              ...(body[2]?.includes('N') && { listVariables: list }),
             });
             executing = false;
+            over = true;
             send('R', [String(result.rc), ...[...(result.set ?? [])].flat()]);
             break;
           }
           case 'V': variables?.(body); break;
+          case 'A': listed?.(body); break;
           case 'O': host.say(body[0] ?? ''); break;
           case 'T': host.trace(body[0] ?? ''); break;
           case 'P': send('L', [await host.pull()]); break;
@@ -196,13 +224,17 @@ export class ProgramEngine implements RexxEngine {
       // 'close' would also wait for programs that the macro left running in the background.
       child.on('exit', (code, sig) => setTimeout(ended, 50, code, sig));
 
-      send('S', [request.name, request.source, request.args, request.defaultEnvironment, ...request.environments]);
+      // A message of its own, and not one more string in S: a helper that does not know it ends without running
+      // the program, while an additional string would pass unnoticed.
+      send(request.restricted ? 'X' : 'S', [request.name, request.source, request.args, request.defaultEnvironment, ...request.environments]);
     });
   }
 }
 
 /** Regina, through the helper program in native/regina-helper. */
 export class ReginaEngine extends ProgramEngine {
+  override readonly restricts = true;
+
   constructor(helper: string, private readonly configured = '') {
     super('regina', helper);
   }

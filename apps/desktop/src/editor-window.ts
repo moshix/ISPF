@@ -276,7 +276,7 @@ export class EditorWindow {
     const close = (): void => { if (!this.window.isDestroyed()) this.window.destroy(); };
     dialog.showMessageBox(this.window, {
       type: 'error', buttons: ['Close Window'], message: 'This editor window has to close.',
-      detail: `${message.slice(0, 2000)}\n\nIf RECOVERY is on, unsaved changes are offered again when you next edit the file.`,
+      detail: `${message.slice(0, 2000)}\n\nIf RECOVERY is on, changes in files are offered again when you next edit the file. Changes in ISPF tables that are not saved are lost.`,
     }).then(close, close);
   }
 }

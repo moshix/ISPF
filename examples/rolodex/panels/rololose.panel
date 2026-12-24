@@ -1,0 +1,15 @@
+)ATTR
+  @ TYPE(OUTPUT) INTENS(LOW) CAPS(OFF)
+)BODY EXPAND(\\)
+%\-\  UNSAVED CHANGES  \-\
+%COMMAND ===>_ZCMD                                                            \ \
++
++LAST NAME  :@RLAST                         +
++FIRST NAME :@RFIRST                        +
++PHONE      :@RPHONE                        +
++
++Press%ENTER+to drop your changes, or%END+to go back to the card.
+)INIT
+  &ZCMD = ' '
+)PROC
+)END

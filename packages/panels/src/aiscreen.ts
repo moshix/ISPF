@@ -1,12 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { CommandError, Grid, keepEnd, padColumns, sliceColumns, textColumns, columnMap, fitting, wrapLine, type Color, type InputEvent, type LineChange, type Message, type ScreenFrame } from '@ispf/core';
+import { CommandError, Grid, keepEnd, padColumns, sliceColumns, textColumns, columnMap, fitting, wrapLine, type Color, type InputEvent, type LineChange, type Message, type Position, type ScreenFrame } from '@ispf/core';
 import { askAi, cleanAnswer } from './aiclient.ts';
 import { countLines, parseEdits, type AiEdit } from './aiedits.ts';
 import { markChanges, markLine, type MarkedChanges, type Piece } from './aimarks.ts';
 import { cutLine, reviewRows, sameScope, type Review } from './aireview.ts';
 import { rangesOf, type AiScope, type AiSelection } from './aiselection.ts';
 import { holdsKey, type AiConversation, type AiKey, type AiProposal, type AiTurn } from './aistore.ts';
-import { TextField, drawTitle, note, type Navigator, type Screen } from './screen.ts';
+import { TextField, drawTitle, nextField, note, type Navigator, type Screen } from './screen.ts';
 
 export { wrapLine };
 
@@ -132,6 +132,8 @@ export class AiScreen implements Screen {
   private rows: readonly Row[] = [];
   private cols = 0;
   private height = 1;
+  /** Rows of the last screen. */
+  private screenRows = 24;
   private top = 0;
   /** Where the next render starts: at the newest question, or at the end. */
   private goTo: 'question' | 'proposal' | 'review' | 'end' | undefined = 'question';
@@ -566,6 +568,29 @@ export class AiScreen implements Screen {
     return Math.max(0, this.rows.findIndex((r) => r.block === block));
   }
 
+  get ownsKeys(): boolean {
+    return this.offer !== undefined;
+  }
+
+  /** While a proposal waits for an answer, every key belongs to it. */
+  get spot(): string | undefined {
+    return this.offer ? undefined : `${this.active} ${this[this.active].cursor} ${this.top}`;
+  }
+
+  /** Tab changes between the two fields, so it starts at the other one. The key itself also counts for `repeated`. */
+  tabFrom(at: Position, back: boolean): boolean {
+    const fields = (['command', 'question'] as const).map((name) => ({ name, row: name === 'command' ? 1 : this.questionRow, col: this.place(this[name]).col }));
+    this.active = nextField(fields, at, back)?.name === 'command' ? 'question' : 'command';
+    return false;
+  }
+
+  nudge(rows: number, from: number): boolean {
+    const before = this.top;
+    const first = this.screenRows - this.height;
+    if (from === (rows < 0 ? first : this.screenRows - 1)) this.scroll(rows);
+    return this.top !== before;
+  }
+
   async handle(event: InputEvent): Promise<void> {
     const again = this.repeated(event);
     if (this.offer) { await this.decide(this.offer, event, again); return; }
@@ -605,7 +630,7 @@ export class AiScreen implements Screen {
           case 'PageUp': await this.run('UP'); return;
           case 'PageDown': await this.run('DOWN'); return;
           case 'Insert': this.insertMode = !this.insertMode; return;
-          case 'Tab': case 'BackTab': case 'Up': case 'Down': this.active = this.active === 'command' ? 'question' : 'command'; return;
+          case 'Tab': case 'BackTab': this.active = this.active === 'command' ? 'question' : 'command'; return;
           default:
             if (this.active === 'question') this.untouched = false;
             field.key(event.key);
@@ -778,6 +803,7 @@ export class AiScreen implements Screen {
     const at = cols === this.cols ? undefined : this.rows[this.top];
     this.cols = cols;
     this.height = Math.max(1, rows - first);
+    this.screenRows = first + this.height;
     this.rows = this.layout();
     if (at) this.top = Math.max(0, this.rows.findIndex((r) => r.block === at.block && r.line === at.line));
     if (this.goTo === 'question') this.top = this.newest;
@@ -799,7 +825,7 @@ export class AiScreen implements Screen {
     const draw = (row: number, label: string, field: TextField, active: boolean, width = this.fieldWidth, col = this.fieldCol): void => {
       g.put(row, 1, label, { fg: 'white' });
       const shift = field.offset(width, active);
-      g.put(row, col, sliceColumns(field.value, shift, width, options.pad()), { fg: 'red', input: true });
+      g.put(row, col, sliceColumns(field.value, shift, width, options.pad()), { fg: 'red', input: true, underline: true });
     };
     const narrow = cols < NARROW;
     const line = this.commandLine;

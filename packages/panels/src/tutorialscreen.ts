@@ -67,9 +67,11 @@ export class TutorialScreen implements Screen {
   private top = 0;
   private view: View;
   private search: { topic: TutorialTopic; session: EditSession } | undefined;
-  /** What FIND found, or where the user clicked. The cursor is there until the next input. */
+  /** What FIND found, or where the user clicked or went with the arrows. The cursor is there until the next input. */
   private hit: { line: number; at: number } | undefined;
   private clicked: Position | undefined;
+  /** Where the cursor is on the last screen. */
+  private cursorAt: Position = { row: 1, col: 0 };
 
   /** Without a topic it starts with the list. */
   constructor(private readonly nav: Navigator, topic?: string) {
@@ -282,8 +284,12 @@ export class TutorialScreen implements Screen {
           case 'Enter': await this.enter(); return;
           case 'PageUp': await this.runKey('UP'); return;
           case 'PageDown': await this.runKey('DOWN'); return;
-          case 'Up': this.scroll(-1); return;
-          case 'Down': this.scroll(1); return;
+          case 'Up': this.step(-1, 0); return;
+          case 'Down': this.step(1, 0); return;
+          case 'Left': case 'Right':
+            // First through the command, and from its ends over the screen.
+            if (this.clicked || this.hit || !this.command.key(event.key)) this.step(0, event.key === 'Left' ? -1 : 1);
+            return;
           case 'Insert': this.insertMode = !this.insertMode; return;
           case 'Home': case 'End':
             // With nothing typed there is no text to move in, so these keys move in the topic.
@@ -321,6 +327,27 @@ export class TutorialScreen implements Screen {
     this.leaveSpot();
     this.message = undefined;
     this.moveTo(this.top + rows, false);
+  }
+
+  /** The arrows move over the whole screen. At the first and the last row the text scrolls instead. */
+  private step(rows: number, cols: number): void {
+    const from = this.cursorAt;
+    const { view, top } = this;
+    if (rows && from.row === (rows < 0 ? view.first : view.rows - 1)) {
+      this.scroll(rows);
+      this.clicked = from;
+      if (this.top !== top) return;
+    }
+    const to = { row: from.row + rows, col: from.col + cols };
+    if (to.row < 0 || to.row >= view.rows || to.col < 0 || to.col >= view.cols) return;
+    this.cursorTo(to);
+  }
+
+  /** Unlike a click, also to a place beside the command field in the first two rows. */
+  cursorTo(at: Position): void {
+    this.click(at);
+    this.clicked = at;
+    this.cursorAt = at;
   }
 
   private click(at: Position): void {
@@ -435,7 +462,10 @@ export class TutorialScreen implements Screen {
     if (this.showLong && this.message) {
       wrapLine(this.message.long, cols - 2).slice(0, rows - 2).forEach((text, i) => g.put(2 + i, 0, ` ${text}`.padEnd(cols), { fg: 'white' }));
     }
-    return g.frame(cursor, this.heading, { insertMode: this.insertMode, alarm: this.message?.severity === 'error' });
+    const frame = g.frame(cursor, this.heading, { insertMode: this.insertMode, alarm: this.message?.severity === 'error' });
+    // From the frame, because a window that became smaller has moved the cursor.
+    this.cursorAt = frame.cursor;
+    return frame;
   }
 
   private drawPiece(g: Grid, row: number, col: number, piece: Piece, hits: readonly (readonly [number, number])[]): void {

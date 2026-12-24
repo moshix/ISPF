@@ -147,7 +147,8 @@ function drawRow(row: HTMLElement, runs: readonly Run[], message: FrameMessage):
   for (const run of runs) {
     const { fg, bg } = resolveStyle(message.theme, run);
     for (const { text, cols, alone } of segments(run, hasNormalWidth)) {
-      if (text.trim() || bg !== message.theme.background) {
+      // An empty field can have the color of the window, and then only its line shows it.
+      if (text.trim() || run.underline || bg !== message.theme.background) {
         const part = document.createElement('span');
         part.textContent = text;
         part.style.left = `${col * metrics.cellWidth}px`;

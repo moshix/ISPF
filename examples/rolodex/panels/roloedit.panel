@@ -1,0 +1,62 @@
+)ATTR
+  _ TYPE(INPUT) INTENS(HIGH) CAPS(OFF)
+  # TYPE(INPUT) INTENS(HIGH) CAPS(ON)
+)BODY EXPAND(\\)
+%\-\  ROLODEX CARD  \-\
+%COMMAND ===>_ZCMD                                                            \ \
++
++FIRST NAME         %===>_RFIRST                        +
++MIDDLE NAME        %===>_RMIDDLE                       +
++LAST NAME          %===>_RLAST                         +
++TITLE              %===>_RTITLE                        +
++FEMININE/MASCULINE %===>#Z+  (F, M or blank)
++
++ADDRESS            %===>_RADDR1                                        +
++                   %===>_RADDR2                                        +
++PHONE              %===>_RPHONE                        +
++HOURS OF WORK      %===>_RHOURS                                        +
++
++Press%ENTER+to save, or%END+to leave without saving.
+)INIT
+  .ZVARS = '(RSEX)'
+  &ZCMD = ' '
+  .CURSOR = RFIRST
+  /* The values before the first change, to find out if there is anything to lose. */
+  IF (&FIRST = Y)
+    &OFIRST = &RFIRST
+    &OMIDDLE = &RMIDDLE
+    &OLAST = &RLAST
+    &OTITLE = &RTITLE
+    &OSEX = &RSEX
+    &OADDR1 = &RADDR1
+    &OADDR2 = &RADDR2
+    &OPHONE = &RPHONE
+    &OHOURS = &RHOURS
+    &FIRST = N
+)PROC
+  &CHANGED = N
+  IF (&RFIRST ^= &OFIRST)
+    &CHANGED = Y
+  IF (&RMIDDLE ^= &OMIDDLE)
+    &CHANGED = Y
+  IF (&RLAST ^= &OLAST)
+    &CHANGED = Y
+  IF (&RTITLE ^= &OTITLE)
+    &CHANGED = Y
+  IF (&RSEX ^= &OSEX)
+    &CHANGED = Y
+  IF (&RADDR1 ^= &OADDR1)
+    &CHANGED = Y
+  IF (&RADDR2 ^= &OADDR2)
+    &CHANGED = Y
+  IF (&RPHONE ^= &OPHONE)
+    &CHANGED = Y
+  IF (&RHOURS ^= &OHOURS)
+    &CHANGED = Y
+  /* Only a card that is saved needs correct values. */
+  IF (.RESP = ENTER)
+    VER (&RLAST,NONBLANK,MSG=ROLO009)
+    VER (&RSEX,LIST,F,M)
+    /* The list is sorted by this one, so that small and capital letters count the same. */
+    &RSORT = UPPER(RLAST)
+)END

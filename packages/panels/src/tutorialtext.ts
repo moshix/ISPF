@@ -62,7 +62,7 @@ export const TOPICS: readonly TutorialTopic[] = [
         terms: [
           ['0.1 TERMINAL', 'Screen size, PF keys, command delimiter and Enter key'],
           ['0.3 PF KEYS', 'Commands of the function keys. [[KEYS]] also opens it.'],
-          ['0.4 DISPLAY', 'Color theme. The command [[THEME name]] also sets it.'],
+          ['0.4 DISPLAY', 'Color theme, which the command [[THEME name]] also sets, and a calendar on the menus. [[F10]] and [[F11]] show the month before and after.'],
           ['0.6 SUBMIT', 'Where [[SUBMIT]] sends jobs: see the topic [[SUBMIT]]'],
           ['0.7 ENVIRON', 'Library folder, macro folders and REXX'],
           ['0.8 AI', 'OpenAI API key and model for the [[AI]] command'],
@@ -73,7 +73,7 @@ export const TOPICS: readonly TutorialTopic[] = [
         terms: [
           ['SCREEN SIZE', '[[ADAPT]] follows the window. [[24X80]] and others stay fixed, unless the window is smaller.'],
           ['ENTER KEY', '[[ISPF]] processes commands. [[LINE]] starts a new line in the data.'],
-          ['CONFIRM LEAVE', '[[YES]] asks before you leave a changed file. [[NO]] leaves it to [[AUTOSAVE]]: [[ON]] saves, and [[OFF]] asks for [[SAVE]] or [[CANCEL]].'],
+          ['CONFIRM LEAVE', 'For files with [[AUTOSAVE OFF]]: [[YES]] asks before you leave a changed file, and [[NO]] wants [[SAVE]] or [[CANCEL]] first.'],
         ],
       },
     ],
@@ -131,7 +131,7 @@ export const TOPICS: readonly TutorialTopic[] = [
       { heading: 'Saving and leaving' },
       {
         terms: [
-          ['F3 or CANCEL', 'Leaves, and asks first when there are unsaved changes'],
+          ['F3', 'Saves the changes and leaves. [[CANCEL]] leaves without saving.'],
           ['SAVE', 'Saves and keeps editing'],
           ['SAVE;END', 'Saves and leaves at once'],
           ['Esc', 'Stops a running macro and undoes its changes'],
@@ -242,10 +242,10 @@ export const TOPICS: readonly TutorialTopic[] = [
       {
         terms: [
           ['SAVE', 'Saves. [[SAVE FORCE]] also does it when another program has changed the file.'],
-          ['END  CANCEL', 'Leave the file. Both ask first when there are unsaved changes.'],
+          ['END  CANCEL', '[[END]] saves the changes and leaves. [[CANCEL]] drops them at once.'],
           ['RECOVER', 'Brings back unsaved changes after a crash. [[RECOVER DELETE]] deletes them.'],
           ['RECOVERY', '[[ON]] keeps a copy of unsaved changes for a crash. [[OFF]] does not.'],
-          ['AUTOSAVE', '[[ON]] or [[OFF]]: what END does when CONFIRM LEAVE (option 0.1) is NO'],
+          ['AUTOSAVE', '[[ON]]: END saves the changes. [[OFF]]: it asks first (see option 0.1).'],
         ],
       },
       { heading: 'Display' },
@@ -366,9 +366,10 @@ export const TOPICS: readonly TutorialTopic[] = [
     ],
   },
   {
-    id: 'MACROS', name: 'MACROS', title: 'REXX macros',
+    id: 'MACROS', name: 'MACROS', title: 'REXX and CLIST macros',
     parts: [
-      { text: 'A macro is a REXX program in a macro folder (option 0.7). Type its name to run it.' },
+      { text: 'A macro is a REXX program in ~/.rexx or a CLIST in ~/.clist. Option 0.7 changes these folders. Type its name to run it.' },
+      { text: 'Option 6 runs programs that are no macros, for example [[%HELLO MARY]]. Option E of the main menu is an example in CLIST.' },
       { heading: 'An example' },
       {
         example: [
@@ -381,6 +382,7 @@ export const TOPICS: readonly TutorialTopic[] = [
       },
       { heading: 'Take care' },
       { warning: 'Macros can do all that you can do: run only ones you trust.' },
+      { text: 'A CLIST never runs a command of your system, and neither does a REXX program that a CLIST starts.' },
       { heading: 'Panels' },
       { text: 'A macro shows a panel with [[ISPEXEC DISPLAY PANEL(name)]]. Panel files are in the panel folders of option 0.7, messages in their msgs folder. The fields are REXX variables; F3 gives return code 8.' },
       { text: 'A panel wider or longer than the window scrolls with [[F7]] [[F8]] [[F10]] [[F11]]. [[Escape]] stops the macro.' },
@@ -458,7 +460,9 @@ export const TOPICS: readonly TutorialTopic[] = [
       { heading: 'Opening a screen' },
       {
         terms: [
-          ['F2 or SPLIT', 'Divides the window at the cursor and opens a screen. With the cursor near the top or bottom, each screen uses the whole window. Press [[F2]] again to move the line.'],
+          ['F2 or SPLIT', 'Divides the window at the row of the cursor and opens a screen. Move the cursor with the arrows or a click. In the last row nothing happens. Press [[F2]] again to move the line.'],
+          ['Up and Down', 'Take the cursor over the line into the other part. In a long file below the line, press [[Home]] first: Up scrolls the file to its top before it crosses.'],
+          ['Low parts', 'A part with fewer than 4 rows shows only the top of its screen. [[F9]], or opening a panel in it, gives it the whole window.'],
           ['SPLIT NEW', 'Opens one more screen, up to 8'],
           ['ispf file1 file2', 'In the terminal, starts with two files, one above the other. [[ispf file +23]] shows line 23 and highlights it.'],
         ],
@@ -565,7 +569,7 @@ export const TOPICS: readonly TutorialTopic[] = [
   {
     id: 'LEAVE', name: 'LEAVE', title: 'Leaving a changed file',
     parts: [
-      { text: 'You are leaving a file that has unsaved changes.' },
+      { text: 'You are leaving a file that has unsaved changes and AUTOSAVE OFF.' },
       { heading: 'Your answer' },
       {
         terms: [
@@ -604,6 +608,43 @@ export const TOPICS: readonly TutorialTopic[] = [
       { heading: 'The password' },
       { text: 'The first FTP SUBMIT of a session asks for the password. It is kept in memory until you leave the editor, and never saved. A refused password is asked again.' },
       { text: 'Esc stops a SUBMIT that waits for the host.' },
+    ],
+  },
+  {
+    id: 'DTEST', name: 'DTEST', title: 'Dialog Test (option 7)',
+    parts: [
+      { text: 'Option 7 tests panels, messages, tables and programs one by one. Its variables and open tables stay until you leave it; those of the profile pool stay for ever.' },
+      {
+        terms: [
+          ['1 FUNCTIONS', 'Runs a REXX program or a CLIST, or shows a selection panel. Fill in one of PANEL, CMD and PGM. NEWAPPL takes only the ID ISP, because there is one profile pool.'],
+          ['2 PANELS', 'Shows a panel, a message or both. The panel comes again after [[Enter]], until you press [[F3]].'],
+          ['3 VARIABLES', 'All variables. The pool is [[I]] function, [[S]] shared or [[P]] profile.'],
+          ['4 TABLES', 'Shows and changes the rows of a table'],
+          ['5 LOG', 'Shows the ISPF log'],
+          ['6 SERVICES', 'Runs one service, such as [[VPUT (A) SHARED]] or [[TBOPEN MYTABLE]]'],
+          ['7 TRACES', 'Writes service calls and variables to the log'],
+          ['8 BREAKPOINTS', 'Stops a program at a service'],
+        ],
+      },
+      { text: '[[=7.3]] goes to option 3 without leaving Dialog Test, and [[F4]] goes to its menu.' },
+      { warning: 'You are asked to save changed tables when you leave Dialog Test. Recovery is for files only: when you close the window, the terminal is killed or the computer stops, table changes that are not saved are lost.' },
+      { heading: 'Changing variables' },
+      {
+        terms: [
+          ['I', 'Inserts a line'],
+          ['D', 'Deletes a shared or profile variable. A function variable can only be cleared.'],
+          ['F3', 'Stores all changes'],
+          ['CANCEL', 'Drops them'],
+          ['LOCATE AB', 'Goes to a variable; [[F5]] finds the next one'],
+          ['SORT NAME', 'Sorts by name, also [[SORT VALUE]] or [[SORT]] for the pool'],
+          ["X'0A'", 'A value in hexadecimal, for characters that cannot be shown'],
+        ],
+      },
+      { text: 'The column A has [[N]] for a system variable, which cannot be changed, [[X]] or [[H]] for hexadecimal, and [[T]] for a value that is longer than its field can hold.' },
+      { heading: 'At a breakpoint' },
+      { text: 'The options work with the variables and tables of the program that waits. [[G]] lets it go on, and [[C]] ends it and Dialog Test.' },
+      { heading: 'Passwords in the log' },
+      { text: 'The log has [[********]] in place of what is in a hidden field, one with INTENS(NON). The editor knows such a field only when its panel is displayed. If a program uses the value before that, the trace shows it.' },
     ],
   },
 ];

@@ -83,7 +83,7 @@ const PANELS: Readonly<Record<string, (d: Driver) => Promise<void>>> = {
   'editor with a message': async (d) => { await d.app.openFile(join(await d.fill(), 'a.ts')); await d.go('sort nonsense'); await d.send(d.f(1)); },
   'editor with wide characters': async (d) => { await d.app.openFile(join(await d.fill(), 'a.ts')); await d.go('hex on'); await d.go("c return '漢字👨‍👩‍👧' all"); },
   browse: async (d) => d.app.openFile(join(await d.fill(), 'a.ts'), { browse: true }),
-  'confirm leave': async (d) => { await d.app.openFile(join(await d.fill(), 'a.ts')); await d.go('c return yy all'); await d.send(d.f(3)); },
+  'confirm leave': async (d) => { await d.app.openFile(join(await d.fill(), 'a.ts')); await d.go('autosave off'); await d.go('c return yy all'); await d.send(d.f(3)); },
   'confirm delete': async (d) => { await d.app.openFile(await d.fill()); await d.send(d.key('Down'), d.key('Down')); await d.enter('D'); },
   rename: async (d) => { await d.app.openFile(await d.fill()); await d.send(d.key('Down'), d.key('Down')); await d.enter('R'); },
   ai: async (d) => { await d.app.openFile(join(await d.fill(), 'a.ts')); await d.go('ai'); },

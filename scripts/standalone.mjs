@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { builtInFiles } from './builtinfiles.mjs';
 import { inject } from 'postject';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -98,7 +99,7 @@ try {
     format: 'cjs',
     target: 'node24',
     banner: { js: 'const programUrl = require("node:url").pathToFileURL(process.execPath).href, programFolder = require("node:path").dirname(process.execPath);' },
-    define: { 'import.meta.url': 'programUrl', 'import.meta.dirname': 'programFolder' },
+    define: { 'import.meta.url': 'programUrl', 'import.meta.dirname': 'programFolder', ...builtInFiles() },
     logLevel: 'warning',
   });
 

@@ -84,12 +84,13 @@ it('pastes the system clipboard into the text', async () => {
 });
 
 describe('split screen', () => {
-  it('F2 on the command line opens a full screen, and F9 swaps', async () => {
+  it('F2 on the command line leaves only the title of the first screen, and F9 swaps', async () => {
     const d = new Driver();
     writeFileSync(join(d.dir, 'a.txt'), 'file a\n');
     await d.app.openFile('a.txt');
     expect(await d.send(d.f(2))).toContain('PRIMARY OPTION MENU');
     expect(d.text).not.toContain('file a');
+    expect(d.text.split('\n')[1]).toMatch(/^\. \. \./);
     expect(await d.send(d.f(9))).toContain('file a');
     expect(await d.send(d.f(9))).toContain('PRIMARY OPTION MENU');
   });
@@ -160,7 +161,8 @@ describe('split screen', () => {
     await d.app.openFile('b.txt', { browse: true });
     await d.enter('cut');
     expect(d.clip).toBe('four\nfive');
-    await d.send(click(4, 1), PICK.line);
+    // F2 divided the window at the cursor in row 3, so line 2 of this file is in row 8.
+    await d.send(click(8, 1), PICK.line);
     expect(await d.enter()).toContain('1 LINE PICKED');
     await d.send(d.key('Home'));
     await d.enter('cut');
@@ -248,8 +250,8 @@ describe('commands after one that goes to another screen', () => {
 
 describe('leaving a changed file', () => {
   const read = (d: Driver, name: string): string => readFileSync(join(d.dir, name), 'utf8');
-  /** a.txt is open and changed, as after `ispf a.txt`. */
-  async function changed(confirm = true): Promise<Driver> {
+  /** a.txt is open and changed, as after `ispf a.txt`. The question is only asked with AUTOSAVE OFF. */
+  async function changed(confirm = true, autosave = !confirm): Promise<Driver> {
     const d = new Driver();
     d.state.settings.confirmLeave = confirm;
     writeFileSync(join(d.dir, 'a.txt'), 'one\ntwo\n');
@@ -260,6 +262,7 @@ describe('leaving a changed file', () => {
     d.app = e;
     e.resize(24, 80);
     await e.openFile('a.txt');
+    if (!autosave) await command(d, 'autosave off');
     await d.send(click(4, 10), 'X');
     expect(d.text).toContain('twXo');
     return d;
@@ -331,7 +334,7 @@ describe('leaving a changed file', () => {
   });
 
   it('every way out asks, and goes on to its target after the answer', async () => {
-    for (const [way, target] of [['=3.4', 'DATA SET LIST UTILITY'], ['=2', 'EDIT - ENTRY PANEL'], ['=x', undefined], ['return', undefined], ['cancel', undefined], ['end', undefined]] as const) {
+    for (const [way, target] of [['=3.4', 'DATA SET LIST UTILITY'], ['=2', 'EDIT - ENTRY PANEL'], ['=x', undefined], ['return', undefined], ['end', undefined]] as const) {
       const d = await changed();
       await command(d, way);
       expect(d.text, way).toContain('CONFIRM LEAVE');
@@ -377,8 +380,10 @@ describe('leaving a changed file', () => {
 
   it('asks for each changed file of several screens by its name', async () => {
     const d = await twoFiles();
+    await d.enter('autosave off');
     await d.enter('c file two');
     await d.send(d.f(9));
+    await d.enter('autosave off');
     await d.enter('c file one');
     await command(d, '=x');
     expect(d.text).toMatch(/FILE: {4}a\.txt/);
@@ -389,6 +394,61 @@ describe('leaving a changed file', () => {
     expect(d.text).toMatch(/FILE: {4}b\.txt/);
     await d.enter('d');
     expect([d.exited, read(d, 'b.txt')]).toEqual([true, 'file b\n']);
+  });
+
+  it('CANCEL never asks and drops the changes, whatever the settings are', async () => {
+    for (const [confirm, autosave] of [[true, true], [true, false], [false, true], [false, false]] as const) {
+      const d = await changed(confirm, autosave);
+      await command(d, 'cancel');
+      expect([d.exited, read(d, 'a.txt')], `${confirm} ${autosave}`).toEqual([true, 'one\ntwo\n']);
+      expect(d.state.findRecovery(join(d.dir, 'a.txt'))).toEqual([]);
+    }
+  });
+
+  it('with AUTOSAVE ON every way out saves without a question', async () => {
+    for (const [way, target] of [['=3.4', 'DATA SET LIST UTILITY'], ['=x', undefined], ['return', undefined], ['end', undefined]] as const) {
+      const d = await changed(true, true);
+      await command(d, way);
+      expect(d.text, way).not.toContain('CONFIRM LEAVE');
+      expect(read(d, 'a.txt'), way).toBe('one\ntwXo\n');
+      if (target) expect(d.text).toContain(target);
+      expect(d.exited, way).toBe(!target);
+    }
+  });
+
+  it('stays in the editor when saving with AUTOSAVE fails, also for =X', async () => {
+    const d = await changed(true, true);
+    writeFileSync(join(d.dir, 'a.txt'), 'changed by another program\n');
+    await command(d, '=x');
+    expect(d.exited).toBe(false);
+    expect(d.text).toContain('twXo');
+    expect(read(d, 'a.txt')).toBe('changed by another program\n');
+    expect(d.app.hasUnsavedChanges()).toBe(true);
+  });
+
+  it('=X that could not save is forgotten: leaving the file later only goes one panel back', async () => {
+    const d = await changed(true, true);
+    writeFileSync(join(d.dir, 'b.txt'), 'file b\n');
+    await command(d, 'edit b.txt');
+    await command(d, 'c file FILE');
+    writeFileSync(join(d.dir, 'b.txt'), 'changed by another program\n');
+    await command(d, '=x');
+    expect([d.exited, read(d, 'a.txt'), read(d, 'b.txt')]).toEqual([false, 'one\ntwo\n', 'changed by another program\n']);
+    expect(d.text).toContain('FILE b');
+    // The command that failed is still in its field.
+    await d.send(d.key('Home'), d.key('Home'), d.key('EraseEof'));
+    await command(d, 'cancel');
+    expect(d.exited).toBe(false);
+    expect(d.text).toContain('twXo');
+  });
+
+  it('=X from a panel above the file runs what was typed in the line numbers before it saves', async () => {
+    const d = await changed(true, true);
+    await d.send(click(3, 0), 'd');
+    await d.send(d.f(1));
+    expect(d.text).toContain('TUTORIAL');
+    await d.enter('=x');
+    expect([d.exited, read(d, 'a.txt')]).toEqual([true, 'twXo\n']);
   });
 
   it('a panel above the file does not hide the question', async () => {
@@ -444,7 +504,7 @@ describe('leaving a changed file', () => {
 
   it.skipIf(!rexx)('a macro is never asked', async () => {
     for (const [verb, text] of [['end', 'one\ntwXo\n'], ['cancel', 'one\ntwo\n']] as const) {
-      const d = await changed();
+      const d = await changed(true, true);
       macro(d, 'OUT', verb);
       await command(d, 'out');
       expect([d.exited, read(d, 'a.txt')], verb).toEqual([true, text]);

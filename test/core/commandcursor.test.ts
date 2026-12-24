@@ -74,12 +74,13 @@ describe('the cursor on the command line after a command', () => {
     expect(s.cursor).toEqual({ zone: 'cmd', id: 0, col: 0 });
   });
 
-  it('goes back to the start when CANCEL on a changed file asks and editing goes on', async () => {
+  it('goes back to the start when END on a changed file asks and editing goes on', async () => {
     const s = open(['a']);
     s.host.confirmLeave = (): boolean => true;
+    s.profile.autosave = false;
     s.store.update(s.store.dataAt(1), { text: 'changed' });
     expect(s.isDirty()).toBe(true);
-    await enterCommand(s, 'cancel');
+    await enterCommand(s, 'end');
     expect(s.asked).toBe(true);
     expect(s.closed).toBeFalsy();
     expect(s.command).toBe('');

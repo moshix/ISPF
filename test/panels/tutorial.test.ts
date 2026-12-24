@@ -21,7 +21,7 @@ class Alone {
   left = 0;
   readonly screen: TutorialScreen;
   constructor(topic: string | undefined, public rows = 24, public cols = 80) {
-    const nav: Navigator = { keyCommand: (n) => KEYS[n] ?? '', command: async () => false, back: () => void this.left++, push: () => undefined, measuring: false, tooSmall: false, isTop: () => true };
+    const nav: Navigator = { keyCommand: (n) => KEYS[n] ?? '', command: async () => false, back: () => void this.left++, push: () => undefined, measuring: false, cropped: false, tooSmall: false, isTop: () => true };
     this.screen = new TutorialScreen(nav, topic);
     this.frame();
   }
@@ -148,9 +148,10 @@ describe('tutorial panel', () => {
   });
 
   it('has a title and different names for all topics that the panels ask for', () => {
-    const folder = 'packages/panels/src';
-    const asked = readdirSync(folder).flatMap((file) => [...readFileSync(join(folder, file), 'utf8').matchAll(/\btopic(?:: | = )'([A-Z]+)'/g)].map((m) => m[1]!));
+    const files = ['packages/panels/src', 'packages/panels/src/dialogtest'].flatMap((folder) => readdirSync(folder).filter((file) => file.endsWith('.ts')).map((file) => join(folder, file)));
+    const asked = files.flatMap((file) => [...readFileSync(file, 'utf8').matchAll(/\btopic(?:: | = )'([A-Z]+)'/g)].map((m) => m[1]!));
     expect(asked).toContain('LEAVE');
+    expect(asked).toContain('DTEST');
     const ids = TOPICS.map((t) => t.id);
     expect(asked.filter((id) => !ids.includes(id))).toEqual([]);
     expect(new Set(TOPICS.map((t) => t.name)).size).toBe(TOPICS.length);
@@ -166,10 +167,14 @@ describe('tutorial panel', () => {
     expect(await d.send(key('PageDown'))).toContain('PAGE 2 OF 5');
     expect(await d.send(key('PageUp'))).toBe(first);
     const lines = first.split('\n');
+    // The arrows move the cursor, and scroll only from the last and the first row.
+    const last = d.frame().rows - 1;
+    for (let row = d.frame().cursor.row; row < last; row++) expect(await d.send(key('Down'))).toBe(first);
+    expect(d.frame().cursor.row).toBe(last);
     expect((await d.send(key('Down'))).split('\n')[3]).toBe(lines[4]);
+    expect(d.frame().cursor.row).toBe(last);
     expect((await d.send({ type: 'wheel', lines: 3 })).split('\n')[3]).toBe(lines[7]);
-    await d.send(key('Up'));
-    expect(await d.send({ type: 'wheel', lines: -3 })).toBe(first);
+    expect(await d.send({ type: 'wheel', lines: -4 })).toBe(first);
     expect(await d.send(key('End'))).toContain('PAGE 5 OF 5');
     expect(d.all).toContain('Enter Next topic: FIND and CHANGE');
     expect(await d.send(key('Home'))).toBe(first);
@@ -184,7 +189,7 @@ describe('tutorial panel', () => {
 
   it('goes to topics by number, name and click, and F3 goes back the same way', async () => {
     const d = new Alone(undefined);
-    expect(d.lines[0]).toMatch(/^ TUTORIAL -+$/);
+    expect(d.lines[0]).toMatch(/^ TUTORIAL -+ PAGE 1 OF 2$/);
     expect(await d.enter('7')).toContain('PRIMARY COMMANDS');
     expect(await d.enter('find')).toContain('FIND AND CHANGE');
     expect(await d.enter('screens')).toContain('SEVERAL SCREENS');
@@ -192,7 +197,7 @@ describe('tutorial panel', () => {
     const row = d.lines.findIndex((l) => l.includes('MACROS'));
     await d.send({ type: 'mouse', action: 'down', at: { row, col: 20 } });
     expect(d.frame().cursor).toEqual({ row, col: 20 });
-    expect(await d.enter()).toContain('REXX MACROS');
+    expect(await d.enter()).toContain('REXX AND CLIST MACROS');
     await d.send(f(3));
     expect(d.left).toBe(0);
     await d.send(f(3));
@@ -306,6 +311,7 @@ describe('tutorial in the application', () => {
     await e.enter('reset');
     expect(await e.send(f(1))).toContain('TUTORIAL - THE EDITOR');
     expect(await e.send(f(3))).toContain('a.txt');
+    await e.enter('autosave off');
     await e.enter('c abc xyz');
     await e.send(f(3));
     await e.send(f(1));

@@ -3,9 +3,10 @@ import { showMessage, substitute, type DialogMessage, type ShownMessage } from '
 
 /**
  * Panel definitions of the ISPF Dialog Developer's Guide and Reference, chapter 6 "Panel
- * definition statement reference": the )ATTR, )BODY, )INIT, )REINIT and )PROC sections with
+ * definition statement reference": the )ATTR, )BODY, )MODEL, )INIT, )REINIT and )PROC sections with
  * assignments, TRUNC, TRANS, UPPER, LENGTH, IF/ELSE, VER, GOTO, EXIT, VGET, VPUT and the
- * control variables .CURSOR, .MSG, .TRAIL, .RESP, .ZVARS, .ATTR, .HELP and .ALARM.
+ * control variables .CURSOR, .MSG, .TRAIL, .RESP, .ZVARS, .ATTR, .HELP and .ALARM. )MODEL,
+ * .CSRROW and .AUTOSEL are for TBDISPL, which is in tabledisplay.ts.
  * This file knows nothing of screens: the application draws the layout that it computes.
  */
 
@@ -58,6 +59,20 @@ type Statement = { readonly line: number; readonly col: number } & (
   | { readonly k: 'goto' | 'label'; readonly label: string }
   | { readonly k: 'vget' | 'vput'; readonly names: readonly string[]; readonly pool: string });
 
+/** The )MODEL section of a table display panel: how the lines for each table row look. */
+export interface ModelSection {
+  /** One to eight lines. A line that is only &NAME stands for the value of that variable: see withModelLines. */
+  readonly lines: readonly string[];
+  /** The attributes of the panel with the defaults of this section, CAPS(OFF) and JUST(ASIS). */
+  readonly attrs: ReadonlyMap<string, Attribute>;
+  /** CLEAR(...): variables that are blank in every row that does not have them. */
+  readonly clear: ReadonlySet<string>;
+  /** ROWS(SCAN): only the rows that match the argument of TBSARG are shown. */
+  readonly scan: boolean;
+  /** The panel has a )REINIT or )PROC section. Without both, Enter without any input does nothing. */
+  readonly returns: boolean;
+}
+
 export interface PanelDefinition {
   readonly name: string;
   readonly attrs: ReadonlyMap<string, Attribute>;
@@ -74,6 +89,8 @@ export interface PanelDefinition {
   readonly init: readonly Statement[];
   readonly reinit: readonly Statement[];
   readonly proc: readonly Statement[];
+  /** Only for a table display panel. */
+  readonly model?: ModelSection;
   /** Every variable that the panel refers to, so that they can be read from the macro at once. */
   readonly names: ReadonlySet<string>;
 }
@@ -89,8 +106,8 @@ const INPUT_TYPES = new Set(['INPUT', 'DATAIN', 'NEF', 'CEF', 'LEF']);
 const OUTPUT_TYPES = new Set(['OUTPUT', 'DATAOUT', 'VOI', 'LID', 'LI', 'SC']);
 const NAME = /^[A-Za-z#$@][\w#$@]{0,7}/;
 
-/** An attribute from its keywords; `type` defaults to INPUT as in the manual. */
-function attribute(words: ReadonlyMap<string, string>, line: number): Attribute {
+/** An attribute from its keywords; `type` defaults to INPUT as in the manual. In )MODEL lines CAPS and JUST have other defaults. */
+function attribute(words: ReadonlyMap<string, string>, line: number, inModel = false): Attribute {
   const type = (words.get('TYPE') ?? 'INPUT').toUpperCase();
   const kind: FieldKind = INPUT_TYPES.has(type) ? 'input' : OUTPUT_TYPES.has(type) ? 'output' : 'text';
   const intens = (words.get('INTENS') ?? 'HIGH').toUpperCase();
@@ -99,9 +116,9 @@ function attribute(words: ReadonlyMap<string, string>, line: number): Attribute 
   if (color && !COLORS[color]) throw new PanelError(line, `COLOR(${color}) is not WHITE, RED, BLUE, GREEN, PINK, YELLOW or TURQ`);
   // Table 12 "Color defaults": protected fields are white or blue, input fields red or green.
   const fg = (color && COLORS[color]) || CUA[type] || (kind === 'input' ? (intens === 'LOW' ? 'green' : 'red') : intens === 'LOW' ? 'blue' : 'white');
-  const caps = (words.get('CAPS') ?? 'ON').toUpperCase();
+  const caps = (words.get('CAPS') ?? (inModel ? 'OFF' : 'ON')).toUpperCase();
   if (!['ON', 'OFF', 'IN', 'OUT'].includes(caps)) throw new PanelError(line, `CAPS(${caps}) must be ON, OFF, IN or OUT`);
-  const just = (words.get('JUST') ?? 'LEFT').toUpperCase();
+  const just = (words.get('JUST') ?? (inModel ? 'ASIS' : 'LEFT')).toUpperCase();
   if (!['LEFT', 'RIGHT', 'ASIS'].includes(just)) throw new PanelError(line, `JUST(${just}) must be LEFT, RIGHT or ASIS`);
   const padWord = words.get('PADC') ?? words.get('PAD');
   const pad = padWord === undefined ? (kind === 'input' ? undefined : ' ') : /^NULLS$/i.test(padWord) ? ' ' : /^USER$/i.test(padWord) ? undefined : padWord.charAt(0) || ' ';
@@ -121,8 +138,11 @@ function keywords(text: string): Map<string, string> {
 /** Text without comments; the columns of the rest stay where they were. */
 const uncomment = (line: string): string => line.replace(/\/\*.*?(\*\/|$)/g, (c) => ' '.repeat(c.length));
 
-/** Reads a panel definition. Throws PanelError for a mistake, with its line. */
-export function parsePanel(name: string, text: string): PanelDefinition {
+/**
+ * Reads a panel definition. Throws PanelError for a mistake, with its line. With `table` the panel
+ * is for TBDISPL and must have a )MODEL section; without it, it must not have one.
+ */
+export function parsePanel(name: string, text: string, options: { readonly table?: boolean } = {}): PanelDefinition {
   const lines = text.replace(/\r\n?/g, '\n').replace(/\n$/, '').split('\n');
   let section = 'BODY';
   let defaults: [string, string, string] = ['%', '+', '_'];
@@ -131,6 +151,9 @@ export function parsePanel(name: string, text: string): PanelDefinition {
   const sections: Record<string, { text: string; line: number }[]> = { INIT: [], REINIT: [], PROC: [] };
   let bodyHeader = '';
   let seenBody = false;
+  const modelLines: string[] = [];
+  let modelHeader: { text: string; line: number } | undefined;
+  let returns = false;
   lines.forEach((raw, i) => {
     const head = /^\)(\w+)\b(.*)$/.exec(raw);
     if (head) {
@@ -139,22 +162,32 @@ export function parsePanel(name: string, text: string): PanelDefinition {
       const d = /DEFAULT\(\s*(\S{3})\s*\)/i.exec(rest);
       if (section === 'ATTR' && d) defaults = Array.from(d[1]!) as [string, string, string];
       if (section === 'BODY') { bodyHeader = rest; seenBody = true; if (d) defaults = Array.from(d[1]!) as [string, string, string]; }
-      if (['MODEL', 'AREA'].includes(section)) throw new PanelError(i + 1, `)${section} is not supported: table displays and scrollable areas are not available`);
+      if (section === 'REINIT' || section === 'PROC') returns = true;
+      if (section === 'AREA') throw new PanelError(i + 1, ')AREA is not supported: scrollable areas are not available');
+      if (section === 'MODEL') {
+        if (!options.table) throw new PanelError(i + 1, ')MODEL is for table displays: show this panel with TBDISPL');
+        if (modelHeader) throw new PanelError(i + 1, 'The panel has more than one )MODEL section');
+        modelHeader = { text: rest, line: i + 1 };
+      }
       return;
     }
     if (section === 'END') return;
     if (section === 'ATTR') attrLines.push({ text: uncomment(raw), line: i + 1 });
     else if (section === 'BODY') body.push(raw);
+    else if (section === 'MODEL') modelLines.push(raw);
     else if (sections[section]) sections[section]!.push({ text: raw, line: i + 1 });
     // )PANEL, )CCSID, )FIELD, )HELP, )PNTS, )LIST, )ABC... are read and left out.
   });
   if (!seenBody && !body.length) throw new PanelError(0, 'The panel has no )BODY');
   if (defaults.some((c) => c === '&' || c === ' ')) throw new PanelError(0, 'DEFAULT needs three characters other than & and blank');
-  const attrs = new Map<string, Attribute>([
-    [defaults[0], attribute(new Map([['TYPE', 'TEXT'], ['INTENS', 'HIGH']]), 0)],
-    [defaults[1], attribute(new Map([['TYPE', 'TEXT'], ['INTENS', 'LOW']]), 0)],
-    [defaults[2], attribute(new Map([['TYPE', 'INPUT'], ['INTENS', 'HIGH']]), 0)],
+  if (options.table && !modelHeader) throw new PanelError(0, 'TBDISPL needs a panel with a )MODEL section');
+  const defaultAttributes = (inModel: boolean): Map<string, Attribute> => new Map([
+    [defaults[0], attribute(new Map([['TYPE', 'TEXT'], ['INTENS', 'HIGH']]), 0, inModel)],
+    [defaults[1], attribute(new Map([['TYPE', 'TEXT'], ['INTENS', 'LOW']]), 0, inModel)],
+    [defaults[2], attribute(new Map([['TYPE', 'INPUT'], ['INTENS', 'HIGH']]), 0, inModel)],
   ]);
+  const attrs = defaultAttributes(false);
+  const modelAttrs = defaultAttributes(true);
   for (const { text: t, line } of attrLines) {
     const m = /^\s*(\S)\s+(.*)$/u.exec(t);
     if (!t.trim()) continue;
@@ -163,6 +196,7 @@ export function parsePanel(name: string, text: string): PanelDefinition {
     if (words.has('AREA')) throw new PanelError(line, 'AREA attributes are not supported');
     if (m[1] === '&') throw new PanelError(line, 'The ampersand cannot be an attribute character');
     attrs.set(m[1]!, attribute(words, line));
+    modelAttrs.set(m[1]!, attribute(words, line, true));
   }
   const header = keywords(bodyHeader);
   const window = /^\s*(\d+)\s*,\s*(\d+)\s*$/.exec(header.get('WINDOW') ?? '');
@@ -174,11 +208,16 @@ export function parsePanel(name: string, text: string): PanelDefinition {
   // Fields and substituted variables of the body.
   for (const row of body) {
     for (const v of row.matchAll(/&([A-Za-z#$@][\w#$@]{0,7})/g)) names.add(v[1]!.toUpperCase());
-    for (const seg of segments(row, attrs, defaults)) {
-      if (seg.attr.kind === 'text') continue;
-      const field = NAME.exec(seg.text)?.[0];
-      if (field) names.add(field.toUpperCase());
+  }
+  addFieldNames(body, attrs, defaults, names);
+  const model = modelHeader && { ...readModel(modelHeader, modelLines), attrs: modelAttrs, returns };
+  if (model) {
+    for (const line of model.lines) {
+      const variable = MODEL_VARIABLE.exec(line)?.[1];
+      if (variable) names.add(variable.toUpperCase());
+      else addFieldNames([line], modelAttrs, defaults, names);
     }
+    for (const n of model.clear) names.add(n);
   }
   const width = header.get('WIDTH');
   if (width?.startsWith('&')) names.add(width.slice(1).toUpperCase());
@@ -189,7 +228,70 @@ export function parsePanel(name: string, text: string): PanelDefinition {
     ...(header.has('CMD') ? { cmd: header.get('CMD')!.toUpperCase() } : {}),
     ...(window ? { window: { width: Number(window[1]), depth: Number(window[2]) } } : {}),
     init: parsed.INIT, reinit: parsed.REINIT, proc: parsed.PROC,
+    ...(model ? { model } : {}),
   };
+}
+
+/** Adds the variables of the input and output fields of some rows. */
+function addFieldNames(rows: readonly string[], attrs: ReadonlyMap<string, Attribute>, defaults: readonly string[], names: Set<string>): void {
+  for (const row of rows) {
+    for (const seg of segments(row, attrs, defaults)) {
+      if (seg.attr.kind === 'text') continue;
+      const field = NAME.exec(seg.text)?.[0];
+      if (field) names.add(field.toUpperCase());
+    }
+  }
+}
+
+const MAX_MODEL_LINES = 8;
+/** A variable model line: a variable in column 1 and nothing else. */
+const MODEL_VARIABLE = /^&([A-Za-z#$@][\w#$@]{0,7})\.?\s*$/;
+
+/** The )MODEL header with CLEAR and ROWS, and its lines. */
+function readModel(header: { readonly text: string; readonly line: number }, lines: readonly string[]): Pick<ModelSection, 'lines' | 'clear' | 'scan'> {
+  const { line } = header;
+  const words = keywords(header.text);
+  // What is left without the KEYWORD(value) pairs can only be a mistake, or a keyword that is not supported.
+  const rest = header.text.replace(/[A-Za-z]+\s*\([^)]*\)/g, ' ').trim();
+  const unknown = [...words.keys()].find((k) => k !== 'CLEAR' && k !== 'ROWS') ?? rest;
+  if (unknown) throw new PanelError(line, `)MODEL can have CLEAR(names) and ROWS(ALL or SCAN), not ${unknown}`);
+  const rows = (words.get('ROWS') ?? 'ALL').toUpperCase();
+  if (rows !== 'ALL' && rows !== 'SCAN') throw new PanelError(line, `ROWS(${rows}) must be ALL or SCAN`);
+  const clear = (words.get('CLEAR') ?? '').toUpperCase().split(/[\s,]+/).filter(Boolean);
+  const wrong = clear.find((n) => NAME.exec(n)?.[0] !== n);
+  if (wrong) throw new PanelError(line, `CLEAR has ${wrong}, which is not a variable name`);
+  checkModelLines(lines, line);
+  lines.forEach((text, i) => {
+    if (/^&[A-Za-z#$@]/.test(text) && !MODEL_VARIABLE.test(text)) throw new PanelError(line + i + 1, 'A variable model line can have only the variable');
+  });
+  return { lines, clear: new Set(clear), scan: rows === 'SCAN' };
+}
+
+function checkModelLines(lines: readonly string[], line: number): void {
+  if (!lines.length || lines.length > MAX_MODEL_LINES) throw new PanelError(line, `)MODEL must have 1 to ${MAX_MODEL_LINES} lines, and not ${lines.length}`);
+}
+
+/**
+ * Replaces the variable model lines of a table display panel by the values of their variables, and
+ * leaves out those with the value OMIT. That is done once, before )INIT, as in ISPF. The result has
+ * the names of the new fields too.
+ */
+export function withModelLines(def: PanelDefinition, get: (name: string) => string | undefined): PanelDefinition {
+  const { model } = def;
+  if (!model?.lines.some((line) => MODEL_VARIABLE.test(line))) return def;
+  const names = new Set(def.names);
+  const lines = model.lines.flatMap((line) => {
+    const variable = MODEL_VARIABLE.exec(line)?.[1]?.toUpperCase();
+    if (!variable) return [line];
+    const value = get(variable) ?? '';
+    if (/^OMIT\b/i.test(value)) return [];
+    if (/[\r\n]/.test(value)) throw new PanelError(0, `The value of the model line &${variable} is more than one line`);
+    if (/^&[A-Za-z#$@]/.test(value)) throw new PanelError(0, `The value of the model line &${variable} cannot be a variable again`);
+    addFieldNames([value], model.attrs, def.defaults, names);
+    return [value];
+  });
+  checkModelLines(lines, 0);
+  return { ...def, names, model: { ...model, lines } };
 }
 
 // ------------------------------------------------------------------ statements
@@ -537,6 +639,22 @@ export class DialogVariables {
     this.local.set(name, value);
     this.changed.add(name);
   }
+  /** For the next service call, which reads the variables again. */
+  reset(): void {
+    this.local.clear();
+    this.changed.clear();
+  }
+  /** Remembers how some variables are now. The returned function puts them back, as if they had not been set since. */
+  keep(names: Iterable<string>): () => void {
+    const before = [...names].map((name) => ({ name, value: this.local.get(name), changed: this.changed.has(name) }));
+    return () => {
+      for (const { name, value, changed } of before) {
+        if (value === undefined) this.local.delete(name);
+        else this.local.set(name, value);
+        if (!changed) this.changed.delete(name);
+      }
+    };
+  }
 }
 
 export interface PanelServices {
@@ -576,10 +694,18 @@ export class PanelRun {
   private messageField: string | undefined;
   private lastField: string | undefined;
   private resp = '';
+  /** The panel itself set .RESP. Only then it decides how the display ends; otherwise .RESP just tells the key. */
+  private respAssigned = false;
   private help = '';
   private zvars: string[] = [];
   private readonly overrides = new Map<string, Map<string, string>>();
   private fieldNames: Set<string> = new Set();
+  private modelFields: { readonly zvars: readonly string[]; readonly names: ReadonlySet<string> } | undefined;
+  /** What the panel assigned to .CSRROW, and to .AUTOSEL in )INIT or )REINIT. Only TBDISPL uses them. */
+  csrrow: string | undefined;
+  autosel: string | undefined;
+  /** The rowid of the current row of a table display. .ATTR of a )MODEL field is for this row only, or for all rows without one. */
+  currentRow: number | undefined;
 
   constructor(readonly def: PanelDefinition, readonly vars: DialogVariables, private readonly services: PanelServices) {}
 
@@ -587,8 +713,8 @@ export class PanelRun {
     return this.def.name;
   }
 
-  /** Runs )INIT, or )REINIT for a redisplay; `msg` and `cursor` are the operands of DISPLAY. */
-  async start(msg?: string, cursor?: string, redisplay = false): Promise<void> {
+  /** Runs )INIT, or )REINIT for a redisplay; `msg` and `cursor` are the operands of DISPLAY. A message of SETMSG has its text already. */
+  async start(msg?: string | ShownMessage, cursor?: string, redisplay = false): Promise<void> {
     this.fieldNames = new Set(this.layout(80).fields.map((f) => f.name));
     if (cursor) this.cursor = cursor.toUpperCase();
     // The operands come first; .MSG and .CURSOR of the section override them.
@@ -596,32 +722,67 @@ export class PanelRun {
     this.execute(redisplay ? this.def.reinit : this.def.init, true);
     // .ZVARS of the section can have named the Z fields.
     this.fieldNames = new Set(this.layout(80).fields.map((f) => f.name));
-    if (msg && !this.pending) this.pending = { id: msg.toUpperCase() };
+    if (msg && !this.pending) this.pending = typeof msg === 'string' ? { id: msg.toUpperCase() } : { own: msg };
     await this.showPending(true);
+  }
+
+  /** The names of the )MODEL fields. .ZVARS can change them, so they belong to one list of names. */
+  private get modelNames(): ReadonlySet<string> {
+    if (this.modelFields?.zvars !== this.zvars) this.modelFields = { zvars: this.zvars, names: new Set(this.layoutModel(80).fields.map((f) => f.name)) };
+    return this.modelFields.names;
+  }
+
+  private isField(name: string): boolean {
+    return this.fieldNames.has(name) || this.modelNames.has(name);
+  }
+
+  /** Before `start`, whenever TBDISPL shows a panel: forgets the cursor and the message of the last display. `position` is CSRPOS, from 1. */
+  renew(position = 1): void {
+    this.cursor = this.messageField = this.lastField = this.message = this.csrrow = this.autosel = undefined;
+    this.csrpos = Math.max(0, position - 1);
+    this.alarm = false;
+  }
+
+  /** The field for the cursor by name, if a message, the panel or the program named one, and the place in it, from 0. */
+  get wantedCursor(): { readonly name: string | undefined; readonly pos: number } {
+    return { name: (this.messageField ?? this.cursor)?.trim() || undefined, pos: this.csrpos };
   }
 
   /** True when the panel has an input or output field with this name. */
   hasField(name: string): boolean {
-    return this.fieldNames.has(name.toUpperCase());
+    return this.isField(name.toUpperCase());
   }
 
   /** Where everything of the body is for a window `width` columns wide. */
   layout(width: number): PanelLayout {
+    return this.lay(this.def.body, this.def.attrs, width, { z: 0, command: this.def.cmd }, 'Row');
+  }
+
+  /** The lines of one table row in a window `width` columns wide; empty for a panel without )MODEL. */
+  layoutModel(width: number): PanelLayout {
+    const { def } = this;
+    if (!def.model) return { texts: [], fields: [], rows: 0, cols: 0 };
+    // .ZVARS names the Z fields of the body first.
+    const state = { z: 0, command: def.cmd };
+    this.lay(def.body, def.attrs, width, state, 'Row');
+    return this.lay(def.model.lines, def.model.attrs, width, { z: state.z, command: '' }, 'Model line');
+  }
+
+  /** `state` goes on from the body to the model lines. Variables in the text of model lines are not replaced, as in ISPF. */
+  private lay(lines: readonly string[], attrs: ReadonlyMap<string, Attribute>, width: number, state: { z: number; command: string | undefined }, what: 'Row' | 'Model line'): PanelLayout {
     const { def } = this;
     const texts: LaidText[] = [];
     const fields: LaidField[] = [];
     let cols = 0;
     let index = 0;
-    let z = 0;
     const declared = Number(def.width && def.width.startsWith('&') ? this.vars.get(def.width.slice(1).toUpperCase()) : def.width);
     // A field at the end of a row reaches the panel width, normally 80 as in the manual.
     const panelWidth = def.expand ? Math.max(width, 1) : Number.isFinite(declared) && declared > 0 ? declared : 80;
-    let command = def.cmd;
-    def.body.forEach((source, row) => {
-      for (const seg of segments(expandRow(source, def.expand, width), def.attrs, def.defaults)) {
+    lines.forEach((source, row) => {
+      for (const seg of segments(expandRow(source, def.expand, width), attrs, def.defaults)) {
         const own = textColumns(seg.text);
         if (seg.attr.kind === 'text') {
-          const text = substitute(seg.text, (n) => this.vars.get(n));
+          const text = what === 'Row' ? substitute(seg.text, (n) => this.vars.get(n)) : seg.text;
           // A substituted text keeps to its place when another field follows it.
           const shown = seg.closed ? cut(text, own) : text;
           if (shown.trim() && seg.attr.intens !== 'NON') texts.push({ row, col: seg.col, text: shown, attr: this.attrOf(undefined, seg.attr) });
@@ -629,17 +790,22 @@ export class PanelRun {
           continue;
         }
         const named = NAME.exec(seg.text)?.[0]?.toUpperCase();
-        if (!named) throw new PanelError(0, `Row ${row + 1} has a field without a name at column ${seg.col + 1}`);
+        if (!named) throw new PanelError(0, `${what} ${row + 1} has a field without a name at column ${seg.col + 1}`);
         // Fields named Z get their names from .ZVARS, in order.
-        const name = named === 'Z' ? (this.zvars[z++] ?? 'Z') : named;
+        const name = named === 'Z' ? (this.zvars[state.z++] ?? 'Z') : named;
         const length = seg.closed ? Math.max(1, own) : Math.max(own, panelWidth - seg.col, 1);
         const widthShown = seg.closed ? length : Math.max(own, Math.min(length, width - seg.col), 1);
-        if (command === undefined && seg.attr.kind === 'input') command = name;
-        fields.push({ index: index++, name, row, col: seg.col, width: widthShown, length, attr: this.attrOf(name, seg.attr), command: seg.attr.kind === 'input' && name === command });
+        if (state.command === undefined && seg.attr.kind === 'input') state.command = name;
+        fields.push({ index: index++, name, row, col: seg.col, width: widthShown, length, attr: this.attrOf(name, seg.attr), command: seg.attr.kind === 'input' && name === state.command });
         cols = Math.max(cols, seg.col + widthShown);
       }
     });
-    return { texts, fields, rows: def.body.length, cols };
+    return { texts, fields, rows: lines.length, cols };
+  }
+
+  /** The attribute of a )MODEL field in one row. */
+  rowAttribute(field: LaidField, rowid: number): Attribute {
+    return this.attrOf(`${field.name} ${rowid}`, field.attr);
   }
 
   /** The attribute of a field with the overrides of .ATTR. */
@@ -659,12 +825,27 @@ export class PanelRun {
 
   /** What a field shows when the panel is displayed: CAPS and JUST of the manual. */
   initialValue(field: LaidField): string {
-    let v = this.vars.get(field.name) ?? '';
+    return this.displayed(field, this.vars.get(field.name) ?? '');
+  }
+
+  /** A value as the field shows it. */
+  displayed(field: LaidField, value: string): string {
+    let v = value;
     if (field.attr.caps === 'ON' || field.attr.caps === 'OUT') v = v.toUpperCase();
     if (field.attr.just === 'LEFT') v = v.trimStart();
     v = v.trimEnd();
-    if (field.attr.just === 'RIGHT') v = v.trim().padStart(field.length);
+    if (field.attr.just === 'RIGHT') {
+      v = v.trim();
+      // Only table displays count the columns of wide characters here; other panels stay as they were.
+      v = ' '.repeat(Math.max(0, field.length - (this.def.model ? textColumns(v) : v.length))) + v;
+    }
     return v;
+  }
+
+  /** What the variable of an input field gets for a typed text. */
+  stored(field: LaidField, raw: string): string {
+    const v = field.command || field.attr.just !== 'ASIS' ? raw.trim() : raw.trimEnd();
+    return field.attr.caps === 'ON' || field.attr.caps === 'IN' ? v.toUpperCase() : v;
   }
 
   /** The field for the cursor: the one of .CURSOR or of a message, or else as the manual's default placement says. */
@@ -684,6 +865,12 @@ export class PanelRun {
    * over, and undefined when a message makes it go on: then )REINIT has run.
    */
   async submit(layout: PanelLayout, values: ReadonlyMap<number, string>, touched: ReadonlySet<number>, end: boolean): Promise<number | undefined> {
+    this.store(layout, values, touched);
+    return this.process(end);
+  }
+
+  /** The first half of `submit`: stores the input fields. */
+  store(layout: PanelLayout, values: ReadonlyMap<number, string>, touched: ReadonlySet<number>): void {
     for (const f of layout.fields) {
       if (f.attr.kind !== 'input') continue;
       const raw = values.get(f.index);
@@ -691,20 +878,25 @@ export class PanelRun {
       // A value that is longer than its field stays whole when nobody typed in the field.
       const before = this.vars.get(f.name) ?? '';
       if (!touched.has(f.index) && raw === this.initialValue(f) && before.length > f.length) continue;
-      let v = f.command || f.attr.just !== 'ASIS' ? raw.trim() : raw.trimEnd();
-      if (f.attr.caps === 'ON' || f.attr.caps === 'IN') v = v.toUpperCase();
-      this.vars.set(f.name, v);
+      this.vars.set(f.name, this.stored(f, raw));
     }
+  }
+
+  /** The second half of `submit`: runs )PROC. TBDISPL retrieves the selected row before it. */
+  async process(end: boolean): Promise<number | undefined> {
+    this.csrrow = undefined;
     this.pending = undefined;
     this.messageField = undefined;
     this.message = undefined;
     this.alarm = false;
-    this.resp = '';
+    this.resp = end ? 'END' : 'ENTER';
+    this.respAssigned = false;
     this.execute(this.def.proc, false);
     // After END no message is shown, as DISPLAY of the Services Guide says.
     if (end) return 8;
-    if (this.resp === 'END') return 8;
-    if (!this.pending || this.resp === 'ENTER') return 0;
+    const forced = this.respAssigned ? this.resp : '';
+    if (forced === 'END') return 8;
+    if (!this.pending || forced === 'ENTER') return 0;
     const field = this.messageField;
     this.execute(this.def.reinit, true);
     this.messageField = field;
@@ -716,7 +908,7 @@ export class PanelRun {
     const p = this.pending;
     this.pending = undefined;
     if (!p) return;
-    if ('own' in p) { this.message = p.own; this.alarm = true; return; }
+    if ('own' in p) { this.message = p.own; this.alarm ||= p.own.alarm; return; }
     const m = await this.services.message(p.id);
     if (!m) {
       if (atStart) throw new CommandError('Message not found', `Message ${p.id} is not in the msgs folder of a panel folder`, 12);
@@ -759,7 +951,8 @@ export class PanelRun {
         case 'assign': {
           if (s.target === '.CURSOR' && initial) {
             if (!cursorSet) { this.cursor = this.value(s.value).toUpperCase(); cursorSet = true; }
-          } else this.assign(s.target, s.field, s.value);
+          // ISPF ignores .AUTOSEL in )PROC.
+          } else if (s.target !== '.AUTOSEL' || initial) this.assign(s.target, s.field, s.value);
           pc++;
           break;
         }
@@ -790,33 +983,37 @@ export class PanelRun {
       case '.MSG': if (v.trim()) this.setMessage({ id: v.trim().toUpperCase() }); return;
       case '.HELP': this.help = v; return;
       case '.ALARM': this.alarm = /^Y/i.test(v); return;
-      case '.RESP': this.resp = v.trim().toUpperCase(); return;
+      case '.RESP': this.resp = v.trim().toUpperCase(); this.respAssigned = true; return;
       case '.TRAIL': this.trail = v; return;
+      case '.CSRROW': this.csrrow = v.trim(); return;
+      case '.AUTOSEL': this.autosel = v.trim().toUpperCase(); return;
       case '.ZVARS': this.zvars = v.replace(/[()]/g, ' ').split(/[\s,]+/).filter(Boolean).map((n) => n.toUpperCase()); return;
       case '.ATTR': {
         const name = field === '.CURSOR' ? this.cursor : field;
-        if (name) this.overrides.set(name, new Map([...(this.overrides.get(name) ?? []), ...keywords(v)]));
+        if (!name) return;
+        const key = this.currentRow !== undefined && this.modelNames.has(name) ? `${name} ${this.currentRow}` : name;
+        this.overrides.set(key, new Map([...(this.overrides.get(key) ?? []), ...keywords(v)]));
         return;
       }
     }
-    // Other control variables, such as .AUTOSEL or .PFKEY, have no meaning here.
+    // Other control variables, such as .PFKEY, have no meaning here.
     if (target.startsWith('.')) return;
     this.vars.set(target, v);
-    if (this.fieldNames.has(target)) this.lastField = target;
+    if (this.isField(target)) this.lastField = target;
   }
 
   /** The first message counts; the cursor goes to the field that was last referred to. */
   private setMessage(p: Pending, field = this.lastField): void {
     if (this.pending) return;
     this.pending = p;
-    this.messageField = field && this.fieldNames.has(field) ? field : undefined;
+    this.messageField = field && this.isField(field) ? field : undefined;
   }
 
   private value(e: Expr): string {
     switch (e.k) {
       case 'lit': return e.v;
-      case 'var': if (this.fieldNames.has(e.name)) this.lastField = e.name; return this.vars.get(e.name) ?? '';
-      case 'ctl': return e.name === 'TRAIL' ? this.trail : e.name === 'CURSOR' ? (this.cursor ?? '') : e.name === 'RESP' ? this.resp : e.name === 'HELP' ? this.help : e.name === 'MSG' && this.pending && 'id' in this.pending ? this.pending.id : '';
+      case 'var': if (this.isField(e.name)) this.lastField = e.name; return this.vars.get(e.name) ?? '';
+      case 'ctl': return e.name === 'TRAIL' ? this.trail : e.name === 'CURSOR' ? (this.cursor ?? '') : e.name === 'RESP' ? this.resp : e.name === 'HELP' ? this.help : e.name === 'CSRROW' ? (this.csrrow ?? '') : e.name === 'MSG' && this.pending && 'id' in this.pending ? this.pending.id : '';
       case 'upper': return (this.vars.get(e.name) ?? '').toUpperCase();
       case 'length': return String((this.vars.get(e.name) ?? '').length);
       case 'trunc': {
@@ -936,6 +1133,64 @@ export class PanelRun {
       default: throw new PanelError(0, `VER keyword ${v.keyword} is not supported`);
     }
   }
+}
+
+/** One listed table row, for a screen. */
+export interface ShownRow {
+  readonly rowid: number;
+  /** What a field of )MODEL shows in this row, with what the user typed. */
+  value(field: LaidField): string;
+}
+
+/** Where a table display starts with the cursor. */
+export interface TableCursor {
+  /** The row; undefined for a field of )BODY. */
+  readonly rowid?: number;
+  /** The name of the field. Without one: the first input field of the row, or the command field. */
+  readonly field?: string;
+  /** Place in the field, from 0. */
+  readonly pos: number;
+  /** Scroll to the row when it is out of view. Otherwise the cursor goes to the command field then. */
+  readonly reveal: boolean;
+}
+
+/** What the user did on a table display. */
+export interface TableInput {
+  /** The layout of )BODY, its values by field index, and the fields that were typed in. */
+  readonly layout: PanelLayout;
+  readonly values: ReadonlyMap<number, string>;
+  readonly touched: ReadonlySet<number>;
+  /** END instead of Enter. */
+  readonly end: boolean;
+  /** Table rows that were completely in view. */
+  readonly visible: number;
+}
+
+/**
+ * A running TBDISPL as a screen sees it. The rows that are listed have the numbers 1 to `count`.
+ * What is typed in them belongs to the row, by its rowid, so scrolling and sorting do not matter.
+ * It is implemented in tabledisplay.ts; the screen draws `run.layout` and `run.layoutModel`.
+ */
+export interface TableView {
+  readonly run: PanelRun;
+  readonly count: number;
+  /** The number of the first row in view: from 1 to `count`, or 1 without rows. It is limited to that. */
+  top: number;
+  row(index: number): ShownRow | undefined;
+  /** The number of a row, or 0 when it is not listed any more. */
+  indexOf(rowid: number): number;
+  type(rowid: number, field: LaidField, value: string): void;
+  /** Text for the right end of the title row, such as ROW 1 OF 20. */
+  readonly indicator: string;
+  /** The text after the last row; undefined for BOTTOM OF DATA. */
+  readonly marker: string | undefined;
+  readonly cursor: TableCursor;
+  /** The row of `cursor` is not in view, so it is not selected by itself. */
+  cursorRowHidden(): void;
+  /** Enter does nothing now: nothing was typed, and the panel has neither )REINIT nor )PROC. */
+  idle(bodyChanged: boolean): boolean;
+  /** Enter or END. The return code when the display is over; undefined when it goes on with `run.message` and a new `cursor`. */
+  submit(input: TableInput): Promise<number | undefined>;
 }
 
 /** Numbers compare as numbers, everything else as text. */

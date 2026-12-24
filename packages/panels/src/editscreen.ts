@@ -2,11 +2,12 @@ import { mkdir, rm, stat } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { CommandError, EditSession, PICK, closeSession, keepEnd, type EditHost, type EditLine, type InputEvent, type LineChange, type Message, type ScreenFrame } from '@ispf/core';
 import { encode, loadFile, sameFile, saveFile, showTime, type Fingerprint, type FoundRecovery, type JobLine, type LoadedFile, type StateStore, type Target } from '@ispf/files';
+import type { MacroOrigin } from '@ispf/macro';
 import { countLines, planEdits, planPicked, type AiEdit } from './aiedits.ts';
 import { countOf, differences, partsOf, sameSelection, selectionText, type AiScope, type AiSelection } from './aiselection.ts';
 import { holdsKey } from './aistore.ts';
 import type { OpenOptions } from './contract.ts';
-import type { Navigator, Screen } from './screen.ts';
+import type { CursorPlace, Navigator, Screen } from './screen.ts';
 
 /** Application services that edit sessions share. */
 export interface EditServices {
@@ -19,9 +20,12 @@ export interface EditServices {
   consumed: string | undefined;
   /** Fails when another panel edits this file. */
   inUse(path: string, except?: EditScreen, readOnlyToo?: boolean): Promise<void>;
+  /** Fails with RC 12 when a CLIST, or a program that one called, works in this screen and must not change the file. */
+  protect(screen: EditScreen, path: string): Promise<void>;
   clipboardRead(): Promise<string | undefined>;
   clipboardWrite(text: string): Promise<void>;
-  runMacro(s: EditSession, name: string, args: string): Promise<number | undefined>;
+  /** `origin` is there for the initial macro of a file that another macro opened. */
+  runMacro(screen: EditScreen, name: string, args: string, origin?: MacroOrigin): Promise<number | undefined>;
   closed(screen: EditScreen): Promise<void>;
   /** Shows the panel that asks about unsaved changes. `jump` is where the user wanted to go. */
   confirmLeave(screen: EditScreen, jump: string | undefined): void;
@@ -96,6 +100,8 @@ export class EditScreen implements Screen {
   private dropAfterSave: string | undefined;
   /** Where the user wanted to go when END was entered through =x. */
   jump: string | undefined;
+  /** While the initial macro runs: the macro whose EDIT opened this file. */
+  private origin: MacroOrigin | undefined;
   /** Opens the file of a line of a text panel. */
   private opener: Opener | undefined;
 
@@ -119,7 +125,7 @@ export class EditScreen implements Screen {
     this.session.message = m;
   }
 
-  static async open(target: Target, services: EditServices, options: OpenOptions & { source?: string; profile?: string; macro?: string; rows: number; cols: number }): Promise<EditScreen> {
+  static async open(target: Target, services: EditServices, options: OpenOptions & { source?: string; profile?: string; macro?: string; origin?: MacroOrigin; rows: number; cols: number }): Promise<EditScreen> {
     const loaded = await loadFile(options.source ?? target.path);
     // A member read from a later group is saved as a new file in the first group.
     const file = options.source && options.source !== target.path ? { lines: loaded.lines, format: loaded.format } : loaded;
@@ -131,7 +137,10 @@ export class EditScreen implements Screen {
     if (file.format.encoding === 'latin1') s.setMessage('Not UTF-8: read as Latin-1', 'The file is not valid UTF-8. It is edited and saved as Latin-1, byte for byte.', 'warning');
     if (!options.browse) {
       const macro = options.macro || (s.profile.imacro && options.macro !== 'NONE' ? s.profile.imacro : '');
-      if (macro && macro !== 'NONE') await s.execute(`%${macro}`);
+      if (macro && macro !== 'NONE') {
+        screen.origin = options.origin;
+        try { await s.execute(`%${macro}`); } finally { screen.origin = undefined; }
+      }
       // After the macro, whose own messages would hide this one.
       screen.found = services.state.findRecovery(target.path);
       if (!s.closed) await screen.offerRecovery();
@@ -189,6 +198,7 @@ export class EditScreen implements Screen {
     return {
       save: async (s) => {
         const bytes = encode(s.dataLines().map((l) => (l.eol === undefined ? { text: l.text } : { text: l.text, eol: l.eol })), this.file.format);
+        await services.protect(this, target.path);
         if (!this.print) await mkdir(dirname(target.path), { recursive: true });
         this.print = await saveFile(target.path, bytes, this.print, s.forceSave);
         clearTimeout(this.timer);
@@ -206,14 +216,17 @@ export class EditScreen implements Screen {
       writeText: async (name, lines, mode) => {
         const t = await services.locate(name, target);
         if (target.path && (await sameFile(t.path, target.path))) throw new CommandError('File is being edited', 'Use SAVE to write the file that you are editing');
+        await services.protect(this, t.path);
         await services.inUse(t.path, this);
         const old = await loadFile(t.path);
         if (mode === 'create' && old.print) throw new CommandError('Already exists', `${t.path} already exists; use REPLACE to overwrite it`, 8);
         await mkdir(dirname(t.path), { recursive: true });
         await saveFile(t.path, encode(lines.map((text) => ({ text })), old.print ? { ...old.format, finalEol: true } : { ...this.file.format, finalEol: true }), old.print);
       },
+      checkMove: async (name) => services.protect(this, (await services.locate(name, target)).path),
       deleteText: async (name, lines) => {
         const t = await services.locate(name, target);
+        await services.protect(this, t.path);
         if (target.path && (await sameFile(t.path, target.path))) throw new CommandError('File is being edited', 'MOVE does not delete the file that you are editing');
         // A file that is only shown in VIEW or BROWSE must not disappear under it either.
         await services.inUse(t.path, this, true);
@@ -238,9 +251,9 @@ export class EditScreen implements Screen {
         return system.replace(/\n$/, '').split('\n');
       },
       clipboardList: () => [...clipboards].filter(([, l]) => l.length).map(([n, l]) => `${n} (${l.length})`),
-      runMacro: (s, name, args) => {
+      runMacro: (_s, name, args) => {
         this.macroRan = true;
-        return services.runMacro(s, name, args);
+        return services.runMacro(this, name, args, this.origin);
       },
       command: (_s, verb, args) => this.command(verb, args),
       submit: (lines) => services.submit(this, lines),
@@ -416,6 +429,23 @@ export class EditScreen implements Screen {
     const shown = session.visibleIds();
     if (!last || last.lines !== lines || last.picks !== picks || !sameIds(last.rows, shown)) this.frames.push({ at: performance.now(), lines, rows: shown, picks });
     return frame;
+  }
+
+  get spot(): string {
+    return this.session.spot;
+  }
+
+  get cursorPlace(): CursorPlace {
+    return this.session.cursorPlace;
+  }
+
+  nudge(rows: number, from: number): boolean {
+    return this.session.nudge(rows, from);
+  }
+
+  /** Below the title and the command line every row of the file takes the cursor in all columns. */
+  takesRow(row: number): boolean {
+    return row >= 2;
   }
 
   async handle(event: InputEvent): Promise<void> {

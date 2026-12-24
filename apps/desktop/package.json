@@ -1,7 +1,7 @@
 {
   "name": "@ispf/desktop",
   "productName": "ISPF Editor",
-  "version": "0.9.0",
+  "version": "1.1.0",
   "private": true,
   "description": "ISPF-style editor for local files",
   "type": "module",

@@ -136,6 +136,32 @@ export async function executePrimary(s: EditSession, command: string, builtinOnl
   throw new CommandError('Invalid command', `"${verb}" is not an edit command or a macro in the macro library`);
 }
 
+/**
+ * The built-in command that `command` runs, and its operands, after BUILTIN, DEFINE and abbreviations.
+ * Undefined for a name that must be a macro. Any other name that is no command is given as it is.
+ */
+export function builtInCommand(s: EditSession, command: string): { readonly name: string; readonly args: string } | undefined {
+  let text = command.trim();
+  let builtinOnly = false;
+  let verb = '';
+  // The same steps as in executePrimary.
+  for (;;) {
+    const m = /^(\S+)\s*([^]*)$/.exec(text);
+    verb = (m?.[1] ?? '').toUpperCase();
+    text = m?.[2] ?? '';
+    if (verb !== 'BUILTIN') break;
+    builtinOnly = true;
+  }
+  if (verb.startsWith('%')) return undefined;
+  for (let i = 0; !builtinOnly && i < 10; i++) {
+    const d = s.definitions.get(verb)?.at(-1);
+    if (!d) break;
+    if (d.kind !== 'ALIAS') return undefined;
+    verb = d.target;
+  }
+  return { name: ALIASES[verb] ?? verb, args: text };
+}
+
 /** True when the command is not built in, so a macro may handle it. */
 export function isMacroName(s: EditSession, command: string): boolean {
   let verb = /^\S+/.exec(command.trim())?.[0]?.toUpperCase() ?? '';
@@ -941,6 +967,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     if (!name) throw new CommandError('Enter a file name', 'MOVE needs a member name or a file path');
     if (rest.length > 1) throw new CommandError('Too many operands', 'MOVE moves a whole file. COPY can take a part of one, with its first and last line');
     if (s.pendingMoves.some((m) => m.name === name)) throw new CommandError('Already moved', `${name} is deleted when this data is saved. Use COPY to add its lines once more`);
+    await s.host.checkMove?.(name, s);
     const texts = await s.host.readText(name, s);
     const added = addTexts(s, index, texts);
     s.pendingMoves.push({ name, ids: added.map((l) => l.id), lines: texts });
@@ -999,12 +1026,13 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   },
   END: async (s) => {
     if (s.readOnly || !s.isDirty()) return closeSession(s, 'unchanged');
-    if (asksFirst(s)) return 4;
     if (s.profile.autosave) { await s.save(); return closeSession(s, 'saved'); }
+    if (asksFirst(s)) return 4;
     if (s.profile.autosavePrompt) throw new CommandError('Data changed-SAVE/CANCEL', 'AUTOSAVE is OFF. Enter SAVE to keep the changes or CANCEL to discard them.');
     return closeSession(s, 'cancelled');
   },
-  CANCEL: (s) => (asksFirst(s) ? 4 : closeSession(s, 'cancelled')),
+  // The command itself says that the changes may go, so it never asks.
+  CANCEL: (s) => closeSession(s, 'cancelled'),
   UP: scrollBy('UP'), DOWN: scrollBy('DOWN'), LEFT: scrollBy('LEFT'), RIGHT: scrollBy('RIGHT'),
   TOP: (s) => { s.scroll('UP', 'MAX'); return 0; },
   BOTTOM: (s) => { s.scroll('DOWN', 'MAX'); return 0; },

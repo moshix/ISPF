@@ -208,9 +208,9 @@ describe('HIDE', () => {
     const rows = screen(s);
     expect(rows.join('\n')).not.toContain('NOT DISPLAYED');
     expect(rows.slice(3, 9).map((r) => r.slice(7).trim())).toEqual(['00010', '00020', '00060', '00080', '00090', '00100'].map((n) => `example text line number ${n}`));
-    // The number of the line before hidden lines is underscored.
+    // The number of the line before hidden lines is underscored, as are the fields in row 1.
     const frame = s.render();
-    const underlined = frame.lines.flatMap((runs, row) => runs.filter((r) => r.underline).map((r) => `${row}:${r.text}`));
+    const underlined = frame.lines.flatMap((runs, row) => runs.filter((r) => r.underline && row > 1).map((r) => `${row}:${r.text}`));
     expect(underlined).toEqual(['4:000002', '5:000006']);
     await cmd(s, 'RESET HIDE');
     expect(screen(s).join('\n')).toContain('3 LINE(S) NOT DISPLAYED');
