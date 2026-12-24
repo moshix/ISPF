@@ -565,13 +565,3 @@ The macro command `TENTER`.
 The window version goes to `bin/`. Both scripts need Node.js 22.12 or later and [zig](https://ziglang.org) (`brew install zig`), and `build_cmd.sh` also a C compiler. The macOS version can only be built on a Mac.
 
 For development: `npm run check` runs the type check, lint and tests, and `npm run desktop` starts the window version from source.
-
-### Publish a release
-
-`./release.sh` creates a release on GitHub, with the version of `package.json` the packages in `bin/`, and the terminal version for macOS and Linux amd64 from `dist/`. It needs the [`gh`](https://cli.github.com) command, signed in, and all changes committed and pushed.
-
-```sh
-./release.sh --dry-run  # check everything, publish nothing
-./release.sh --build    # build all packages, ask, then publish
-./release.sh --draft    # a draft that only you can see
-```
