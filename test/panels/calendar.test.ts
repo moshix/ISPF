@@ -13,7 +13,7 @@ const draw = (c: Calendar, rows = 12, cols = 40, text?: string): Grid => {
   c.draw(g, 2);
   return g;
 };
-const shown = (g: Grid): string[] => frameText(g.frame({ row: 0, col: 0 }, '')).map((l) => l.slice(20));
+const shown = (g: Grid): string[] => frameText(g.frame({ row: 0, col: 0 }, '')).map((l) => l.slice(18));
 
 describe('the calendar', () => {
   const today = new Date(2026, 11, 24, 10, 20);
@@ -50,7 +50,8 @@ describe('the calendar', () => {
     const c = new Calendar(() => true, { now: () => today });
     draw(c, 11);
     expect(c.command('LEFT')).toBe(false);
-    draw(c, 12, 19);
+    // One column less than the calendar and its margin need.
+    draw(c, 12, 21);
     expect(c.command('RIGHT')).toBe(false);
     expect(shown(draw(c, 20, 40, 'x'.repeat(40)))[5]).toContain('December');
   });

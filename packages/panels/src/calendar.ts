@@ -3,6 +3,8 @@ import type { Grid } from '@ispf/core';
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 const WEEKDAYS = 'Su Mo Tu We Th Fr Sa';
 const WIDTH = WEEKDAYS.length;
+/** Empty columns between the calendar and the right border of the window. */
+const MARGIN = 2;
 /** The month, the weekdays, up to six weeks and the day of the year. Always reserved in full, so that scrolling through the months does not move it. */
 const HEIGHT = 9;
 const DAY_MS = 86_400_000;
@@ -41,7 +43,7 @@ export class Calendar {
 
   /** Draws it into the first free area below row `from`. Nothing is drawn when the window has no room for it. A `measuring` frame is not shown to the user. */
   draw(g: Grid, from: number, measuring = false): void {
-    const col = g.cols - WIDTH;
+    const col = g.cols - WIDTH - MARGIN;
     const row = this.enabled() && col >= 0 ? this.freeRow(g, from, col) : undefined;
     if (!measuring) this.shown = row !== undefined;
     if (row === undefined) return;
