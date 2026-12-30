@@ -617,6 +617,15 @@ export class EditSession {
     return this.buildLayout().map((r) => this.idAt(r));
   }
 
+  /**
+   * Number of the first data line on the last screen and how many data lines the file has, for
+   * the line below the panel. The first is 0 when no data line can be seen.
+   */
+  shownLines(): { first: number; total: number } {
+    const row = this.layout.find((r) => r.type === 'line' && this.store.at(r.index)?.kind === 'data');
+    return { first: row ? this.store.numberAt(row.index) : 0, total: this.store.dataCount };
+  }
+
   /** Array index the cursor is on, or -1 when it is not on a line. */
   cursorIndex(): number {
     if (this.cursor.zone !== 'lc' && this.cursor.zone !== 'text') return -1;

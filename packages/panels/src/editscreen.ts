@@ -418,6 +418,10 @@ export class EditScreen implements Screen {
     return undefined;
   }
 
+  shownLines(): { first: number; total: number } {
+    return this.session.shownLines();
+  }
+
   render(rows: number, cols: number): ScreenFrame {
     const { session } = this;
     session.resize(rows, cols);

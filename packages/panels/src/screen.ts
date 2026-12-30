@@ -39,6 +39,8 @@ export interface Screen {
   tabFrom?(at: Position, back: boolean): boolean;
   /** Enter or a function key comes next, while the cursor stands here outside of the fields: for a panel where the row of the cursor counts. */
   pointAt?(at: Position): void;
+  /** For a panel that scrolls through lines: where it is, for the line at the bottom of the window. */
+  shownLines?(): { first: number; total: number };
 }
 
 /** What a panel asks of the application. */

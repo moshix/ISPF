@@ -1,7 +1,7 @@
 import { access, constants, copyFile, mkdir, realpath, rename, rm, stat } from 'node:fs/promises';
 import { userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
-import { CommandError, MIN_COLS, MIN_ROWS, THEMES, keepEnd, keepStart, themeById, type EditSession, type Color, type InputEvent, type Message, type ScreenFrame, type Theme, type Position } from '@ispf/core';
+import { CommandError, MIN_COLS, MIN_ROWS, THEMES, fitting, keepEnd, keepStart, themeById, type EditSession, type Color, type InputEvent, type Message, type Run, type ScreenFrame, type Theme, type Position } from '@ispf/core';
 import { compareTrees, differs, fileTarget, fingerprint, libraryPath, listFolder, memberTarget, parseDataSet, pathTarget, patternMatcher, patternName, patternRegExp, resolveTarget, sameFile, saveFile, searchFiles, showTime, TIME_WIDTH, type DataSet, type FileEntry, type Fingerprint, type LibraryConfig, type SearchHit, type SearchResult, type Settings, type Target, type TreeCompareOptions, type TreeCompareResult } from '@ispf/files';
 import { LogonError, checkJob, loadFile, submitFtp, submitReader, type FtpSettings, type Job, type JobLine, type SubmitResult } from '@ispf/files';
 import { DialogCancelled, MacroContext, MacroRunner, TableDisplays, createEngine, ispfLog, type DialogTrace, type StopAnswer, fileId, libraryCandidates, programEnvironment, whyProtected, type DeleteQuestion, type DialogHost, type DialogResult, type DialogTable, type MacroOrigin, type MacroRun, type PopupPlace, type SaveConflict, type TableLibraries } from '@ispf/macro';
@@ -373,8 +373,23 @@ export class App implements AppPort, Navigator {
   private get size(): { rows: number; cols: number } {
     // A fixed size that is larger than the window would have rows that no key brings into view,
     // and a proposal of the AI could count as seen there. So it only limits a larger window.
-    const { rows = Infinity, cols = Infinity } = this.fixedSize ?? {};
-    return { rows: Math.max(MIN_ROWS, Math.min(rows, this.rows)), cols: Math.max(MIN_COLS, Math.min(cols, this.cols)) };
+    const { cols = Infinity } = this.fixedSize ?? {};
+    return { rows: Math.max(MIN_ROWS, this.windowRows - (this.closed ? 1 : 0)), cols: Math.max(MIN_COLS, Math.min(cols, this.cols)) };
+  }
+
+  /** Rows of the window, or of the fixed size when that is lower, with the closing line. */
+  private get windowRows(): number {
+    const { rows = Infinity } = this.fixedSize ?? {};
+    return Math.min(rows, this.rows);
+  }
+
+  /**
+   * The window ends with a line below the panels, when it has a row for that beside the rows a
+   * panel needs. A fixed size such as 24X80 keeps all of its rows for the panels: macros and
+   * panels made for that size see it, and the desktop window is made exactly so high.
+   */
+  private get closed(): boolean {
+    return !this.fixedSize && this.windowRows > MIN_ROWS;
   }
 
   get fixedSize(): { rows: number; cols: number } | undefined {
@@ -420,6 +435,30 @@ export class App implements AppPort, Navigator {
   }
 
   private frame(): ScreenFrame {
+    const parts = this.parts();
+    if (!this.closed) return parts;
+    return { ...parts, rows: parts.rows + 1, lines: [...parts.lines, this.closingLine(parts.cols)] };
+  }
+
+  /**
+   * The line at the bottom of the window, which shows where the panels end. It is in the color of
+   * the title line. For a panel that scrolls through lines, such as EDIT, it tells the number of the
+   * first line on the screen and how many there are, for the panel in the lower part of a split.
+   */
+  private closingLine(cols: number): Run[] {
+    const at = this.regions().at(-1)?.logical.stack.at(-1)?.shownLines?.();
+    const digits = (n: number): string => String(n).padStart(6, '0');
+    // As the title line, it leaves the first and the last column blank. Two dashes stay after the
+    // label, and at least two before it. A narrow window gets the short label or none. Without a
+    // data line on the screen (first is 0) there is no number to show.
+    const inner = cols - 2;
+    const label = at?.total && at.first ? fitting([` LINE ${digits(at.first)} OF ${digits(at.total)} `, ` ${at.first}/${at.total} `, ''], inner - 4) : '';
+    const dashes = label ? '-'.repeat(inner - label.length - 2) + label + '--' : '-'.repeat(inner);
+    return [{ text: ` ${dashes} `, fg: 'white', input: false, reverse: false }];
+  }
+
+  /** The panels of the window: one, or two with the line between them. */
+  private parts(): ScreenFrame {
     const { cols } = this.size;
     const regions = this.regions();
     const frames = regions.map((r) => {
